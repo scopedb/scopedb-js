@@ -32,6 +32,7 @@ import type {
 import {
   Catalog,
   type CatalogOptions,
+  normalizeCatalogDefinition,
   validateCatalogResponse,
 } from "./catalog.js";
 import type { ResultSet } from "./result.js";
@@ -157,7 +158,7 @@ export class Client {
     if (options.expectedVersion !== undefined) headers.set("If-Match", options.expectedVersion);
     const body = definition === undefined
       ? undefined
-      : JSON.stringify(definition);
+      : JSON.stringify(normalizeCatalogDefinition(definition, path));
     options.signal?.throwIfAborted();
     // ScopeDB 0.6 Catalog handlers decode JSON directly without request decompression.
     const prepared = this.prepareRequest(url, { method, headers, body });
@@ -197,9 +198,10 @@ export class Client {
             signal: controller.signal,
           });
           if (!response.ok) {
-            failure = await responseToError(response);
+            const { error, valid } = await decodeHttpError(response);
+            failure = error;
             if (writing) {
-              const rejected = response.status >= 400 && response.status < 500 &&
+              const rejected = valid && response.status >= 400 && response.status < 500 &&
                 response.status !== 408 && failure.code !== undefined;
               failure = new ScopeDBError("CatalogFailed", failure.message, {
                 ...failure,
@@ -207,6 +209,7 @@ export class Client {
                 catalogOutcome: rejected ? "rejected" : "unknown",
                 status: rejected ? "permanent" : "persistent",
               });
+              for (const [key, value] of error.context()) failure.withContext(key, value);
             }
             throw failure;
           }
@@ -335,9 +338,11 @@ export class Client {
     request: StatementRequest,
     options: RequestOptions = {},
   ): Promise<StatementSnapshot> {
+    const url = this.resourceUrl(["statements"]);
+    url.searchParams.set("format", request.format);
     try {
       return expectResponse(
-        await this.requestJson("v1/statements", {
+        await this.requestJson(url, {
           method: "POST",
           body: JSON.stringify(request),
           signal: options.signal,
@@ -346,15 +351,14 @@ export class Client {
         "statement response",
       );
     } catch (cause) {
-      if (options.signal?.aborted) throw cause;
+      if (options.signal?.aborted || !(cause instanceof ScopeDBError)) throw cause;
+      const status = cause.httpStatus;
       // A transport failure or a gateway response cannot prove
       // that submission was rejected. Replaying a mutating statement may run it twice.
       if (
-        cause instanceof ScopeDBError &&
-        ((cause.httpStatus === undefined && cause.isTemporary()) ||
-          (cause.httpStatus !== undefined &&
-            (cause.httpStatus >= 500 ||
-              (cause.code === undefined && (cause.httpStatus === 408 || cause.httpStatus === 429)))))
+        (status === undefined && cause.isTemporary()) ||
+        (status !== undefined && status >= 500) || status === 408 ||
+        (status === 429 && (cause.code === undefined || cause.context().has("response")))
       ) {
         throw new ScopeDBError("Unexpected", "statement submission outcome is unknown", {
           cause,
@@ -367,6 +371,7 @@ export class Client {
           details: cause.details,
         });
       }
+      if (status !== 429 && cause.isTemporary()) cause.setPermanent();
       throw cause;
     }
   }
@@ -679,79 +684,72 @@ function normalizeEndpoint(endpoint: string | URL): URL {
 }
 
 async function responseToError(response: Response, append = false): Promise<ScopeDBError> {
+  return (await decodeHttpError(response, append)).error;
+}
+
+async function decodeHttpError(response: Response, append = false): Promise<{ error: ScopeDBError; valid: boolean }> {
   const retryableByStatus = response.status === 408 ||
     response.status === 429 ||
     response.status >= 500;
+  const validHttpStatus = response.status >= 400 && response.status < 600;
   let body: string;
   try {
     body = await response.text();
   } catch (cause) {
-    return new ScopeDBError("Unexpected", "failed to read response body", {
+    const error = new ScopeDBError("Unexpected", "failed to read response body", {
       cause,
       ...responseMetadata(response),
-      status: retryableByStatus ? "temporary" : "permanent",
+      status: !append && validHttpStatus && retryableByStatus ? "temporary" : "permanent",
     });
+    const valid = !append && validHttpStatus;
+    if (!valid) error.withContext("response", "inconsistent HTTP status and error code");
+    return { error, valid };
   }
-  let message = body.length > 0
-    ? body
-    : response.statusText || `HTTP ${response.status}`;
-  let appendPayload: AppendRowsErrorPayload | undefined;
-  let requestId = response.headers.get("x-request-id") ?? undefined;
-  let serverRetryable: boolean | undefined;
-  let code: string | undefined;
-  let details: unknown;
+
+  let parsed: ParsedErrorPayload | undefined;
   try {
-    const payload: unknown = JSON.parse(body);
-    const parsed = parseErrorPayload(payload);
-    if (parsed !== undefined) {
-      message = parsed.message;
-      code = typeof parsed.raw["code"] === "string"
-        ? parsed.raw["code"]
-        : undefined;
-      details = parsed.raw["details"];
-      requestId = parsed.requestId ?? requestId;
-      serverRetryable = parsed.retryable;
-      if (append) {
-        const modern = isRecord(payload) && "error" in payload;
-        const valid = code !== undefined &&
-          (parsed.raw["retryable"] == null || typeof parsed.raw["retryable"] === "boolean") &&
-          response.status >= 400 && response.status < 600 &&
-          (!modern || validIngestErrorCode(code, response.status));
-        const legacy = modern ? undefined : asAppendRowsErrorPayload(parsed.raw, parsed.message);
-        appendPayload = {
-          message,
-          status: valid && response.status < 500 && (modern || legacy?.status === "failed")
-            ? "failed" : "ambiguous",
-          row_errors: legacy?.row_errors ?? [],
-          row_errors_truncated: legacy?.row_errors_truncated ?? false,
-        };
-      }
-    }
+    parsed = parseErrorPayload(JSON.parse(body));
   } catch {
     // Fall back to the raw response body.
   }
-
+  const { code, details, retryable: serverRetryable } = parsed ?? {};
+  const message = parsed?.message ?? (body || response.statusText || `HTTP ${response.status}`);
+  const valid = validHttpStatus &&
+    (!parsed?.modern || (parsed.message !== undefined && code !== undefined &&
+      validHttpErrorCode(code, response.status))) &&
+    (!append || (parsed?.raw !== undefined && code !== undefined &&
+      (parsed.raw["retryable"] == null || typeof parsed.raw["retryable"] === "boolean")));
   const metadata = {
     code,
     details,
     serverRetryable,
     ...responseMetadata(response),
-    ...(requestId === undefined ? {} : { requestId }),
+    ...(parsed?.requestId === undefined ? {} : { requestId: parsed.requestId }),
   };
-  const error = appendPayload === undefined
-    ? new ScopeDBError("Unexpected", message, metadata)
-    : new AppendRowsError(appendPayload, message, metadata);
+
+  let error: ScopeDBError;
+  if (append) {
+    const legacy = parsed?.raw && !parsed.modern
+      ? asAppendRowsErrorPayload(parsed.raw, message)
+      : undefined;
+    error = new AppendRowsError({
+      message,
+      status: valid && response.status < 500 && (parsed?.modern || legacy?.status === "failed")
+        ? "failed" : "ambiguous",
+      row_errors: legacy?.row_errors ?? [],
+      row_errors_truncated: legacy?.row_errors_truncated ?? false,
+    }, message, metadata);
+  } else {
+    error = new ScopeDBError("Unexpected", message, metadata);
+  }
+  if (!valid) error.withContext("response", "inconsistent HTTP status and error code");
   if (error instanceof AppendRowsError && error.outcome === "ambiguous") {
-    // Retrying an append with an unknown commit outcome can insert duplicates.
-    return error.setPersistent();
+    error.setPersistent();
+  } else if (append ? response.status === 429 && serverRetryable !== false
+    : valid && (serverRetryable ?? retryableByStatus)) {
+    error.setTemporary();
   }
-  const retryable = append
-    ? error instanceof AppendRowsError && response.status === 429 && serverRetryable !== false
-    : serverRetryable ?? retryableByStatus;
-  if (retryable) {
-    return error.setTemporary();
-  }
-  return error.setPermanent();
+  return { error, valid };
 }
 
 async function parseJsonResponse<T>(response: Response): Promise<T> {
@@ -779,43 +777,30 @@ function responseMetadata(response: Response): {
 }
 
 interface ParsedErrorPayload {
-  message: string;
+  modern: boolean;
+  message?: string;
+  code?: string;
+  details?: unknown;
   requestId?: string;
   retryable?: boolean;
-  raw: Record<string, unknown>;
+  raw?: Record<string, unknown>;
 }
 
 function parseErrorPayload(value: unknown): ParsedErrorPayload | undefined {
-  if (!isRecord(value)) {
-    return undefined;
-  }
+  if (!isRecord(value)) return undefined;
+  const modern = "error" in value;
+  if (!modern && typeof value["message"] !== "string") return undefined;
 
-  if (!("error" in value) && typeof value["message"] === "string") {
-    return {
-      message: value["message"],
-      ...(typeof value["request_id"] === "string"
-        ? { requestId: value["request_id"] }
-        : {}),
-      ...(typeof value["retryable"] === "boolean"
-        ? { retryable: value["retryable"] }
-        : {}),
-      raw: value,
-    };
-  }
-
-  const nested = value["error"];
-  if (!isRecord(nested) || typeof nested["message"] !== "string") {
-    return undefined;
-  }
+  const nested = modern ? value["error"] : value;
+  const raw = isRecord(nested) && !Array.isArray(nested) ? nested : undefined;
   return {
-    message: nested["message"],
-    ...(typeof value["request_id"] === "string"
-      ? { requestId: value["request_id"] }
-      : {}),
-    ...(typeof nested["retryable"] === "boolean"
-      ? { retryable: nested["retryable"] }
-      : {}),
-    raw: nested,
+    modern,
+    message: typeof raw?.["message"] === "string" ? raw["message"] : undefined,
+    code: typeof raw?.["code"] === "string" && raw["code"].length > 0 ? raw["code"] : undefined,
+    details: raw?.["details"],
+    requestId: typeof value["request_id"] === "string" ? value["request_id"] : undefined,
+    retryable: typeof raw?.["retryable"] === "boolean" ? raw["retryable"] : undefined,
+    raw,
   };
 }
 
@@ -891,7 +876,7 @@ function expectResponse<T>(
 function isStatementSnapshot(value: unknown): value is StatementSnapshot {
   if (
     !isRecord(value) ||
-    typeof value["statement_id"] !== "string" ||
+    typeof value["statement_id"] !== "string" || value["statement_id"].length === 0 ||
     typeof value["created_at"] !== "string" ||
     !isStatementProgress(value["progress"])
   ) {
@@ -974,7 +959,7 @@ function isStatementErrorDetails(
   value: unknown,
 ): value is StatementErrorDetails {
   return isRecord(value) &&
-    typeof value["code"] === "string" &&
+    typeof value["code"] === "string" && value["code"].length > 0 &&
     typeof value["message"] === "string";
 }
 
@@ -993,7 +978,7 @@ function isAppendRowsResult(
 }
 
 // Known HTTP codes must agree with the status; unknown codes remain forward compatible.
-function validIngestErrorCode(code: string, status: number): boolean {
+function validHttpErrorCode(code: string, status: number): boolean {
   const expected: Record<string, number> = {
     bad_request: 400, not_found: 404, method_not_allowed: 405,
     request_timeout: 408, conflict: 409, precondition_failed: 412,

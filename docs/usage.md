@@ -11,7 +11,7 @@ Follow the [quickstart](../README.md#run-a-query) for your first query. This gui
 - [Read or change table schemas](#read-or-change-table-schemas): inspect, preview, and apply definitions.
 - [Timeouts and HTTP options](#timeouts-and-http-options) and [Errors](#errors): bound work and choose a recovery action.
 
-This guide describes the 0.4 API. For upgrades from 0.3, see [the migration guide](migration-0.4.md); use the documentation included with your installed package for that release.
+This guide describes the 0.5 API. For upgrades from 0.4, see [the migration guide](migration-0.5.md); use the documentation included with your installed package for that release.
 
 ## Connect to ScopeDB
 
@@ -94,12 +94,12 @@ console.log(latest.status);
 const result = await handle.wait();
 ```
 
-- `withMaxElapsedSeconds(seconds)` sets the server's `timeout_seconds` deadline, covering queueing, preparation, and execution. Estimated execution limits are unsupported: deprecated `withMaxEstimatedSeconds()` throws `ConfigInvalid` before submission. Remove that call, or use `withMaxElapsedSeconds()` if a total deadline is intended.
+- `withMaxElapsedSeconds(seconds)` sets the server's `timeout_seconds` deadline, covering queueing, preparation, and execution.
 - `refresh()` and `cancel()` return the cached snapshot without making a network request once the handle reaches a terminal state (`finished`, `failed`, or `cancelled`).
 - Passing an `AbortSignal` to `wait()`, `query()`, or `execute()` stops local waiting without cancelling the server statement; call `handle.cancel()` to request server-side cancellation.
 - `cancel()` returns the observed state, which may still be running or may already have finished. Inspect that state or call `wait()` for the final result; a cancellation request is not confirmation that a write was rolled back.
 - Retain `handle.statementId` to reattach with `client.statementHandle(id)` while the service retains the statement. If polling fails, retry waiting on that handle instead of submitting the SQL again. A query can perform a write, so resubmission can duplicate effects.
-- If the initial submission must be recoverable too, assign `crypto.randomUUID()` with `withStatementId(id)` before `submit()`. Keep the ID even when the submission response is lost; inspect that statement before deciding whether to submit again.
+- If `submit()` (or the submission step of `query()` / `execute()`) fails before receiving a snapshot, `error.statementId` is `undefined`. Retry automatically only when `error.retryable` is `true` (a validated HTTP `429` admission refusal where the server permits retry); reconcile possible effects before replaying a mutating statement after transport failures, HTTP `408`, or HTTP `5xx`.
 
 ## Append rows
 
@@ -274,7 +274,7 @@ await resource.apply(definition, { expectedVersion: preview.version });
 
 - Pass `snapshot.version` unchanged as `expectedVersion`. The version token represents the tenant catalog state; concurrent catalog changes cause `apply()` or `delete()` to fail atomically with HTTP `412` (`code: "precondition_failed"`).
 - Dropping a resource or making destructive schema changes requires `allowDestructive: true`.
-- Catalog definitions use snake_case property names matching the ScopeDB schema model and preserve unknown extension fields across read-modify-write cycles.
+- Catalog definitions use snake_case property names matching the ScopeDB schema model and preserve unknown extension fields across read-modify-write cycles. For column `search` indexes, omit `analyzer` to use the default tokenization patterns, or set `analyzer: { patterns: [...] }` (`CatalogSearchAnalyzer`) for custom regular-expression patterns.
 - Catalog mutations are single-attempt operations. When a mutation fails, inspect `error.catalogOutcome`: `"rejected"` means the change did not take effect, whereas `"unknown"` means the request was interrupted or failed ambiguously and you should re-read `get()` before retrying.
 
 ## Timeouts and HTTP options
@@ -321,11 +321,11 @@ try {
 
 Use the operation-specific recovery fields before retrying a failed call:
 
-| Operation      | What to inspect on `ScopeDBError`                                         | Recovery contract                                                                                                                                            |
-| -------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Queries        | `error.statementId`, `error.retryable`, `error.statementDetails`          | If `error.statementId` is present after a polling failure, resume waiting with `client.statementHandle(error.statementId).wait()` instead of re-running SQL. |
-| Table Appends  | `error instanceof AppendRowsError`, `error.outcome`, `error.writeDetails` | `"failed"` confirms the failed request committed no rows; other stream batches may have committed. `"ambiguous"` requires reconciliation before replay.      |
-| Catalog Writes | `error.catalogOutcome`, `error.httpStatus`, `error.code`                  | `"rejected"` guarantees the change did not apply (for example, `412 precondition_failed`); `"unknown"` requires calling `get()` to inspect current state.    |
+| Operation      | What to inspect on `ScopeDBError`                                         | Recovery contract                                                                                                                                                                                                                                   |
+| -------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Queries        | `error.statementId`, `error.retryable`, `error.statementDetails`          | If `error.statementId` is present after a polling failure, resume waiting with `client.statementHandle(error.statementId).wait()` instead of re-running SQL. Failed submissions leave `error.statementId` as `undefined`; reconcile side effects before replaying a mutating statement unless `error.retryable` is `true`. |
+| Table Appends  | `error instanceof AppendRowsError`, `error.outcome`, `error.writeDetails` | `"failed"` confirms the failed request committed no rows; other stream batches may have committed. `"ambiguous"` requires reconciliation before replay.                                                                                              |
+| Catalog Writes | `error.catalogOutcome`, `error.httpStatus`, `error.code`                  | `"rejected"` guarantees the change did not apply (for example, `412 precondition_failed`); `"unknown"` requires calling `get()` to inspect current state.                                                                                           |
 
 `retryable` describes the error's retry classification; it is not permission to replay an entire workflow. Use the operation-specific fields above. For diagnostics, record `kind`, `code`, `requestId`, and `statementId` when available. An error is not guaranteed to have an HTTP status: encoding, cancellation, and transport failures can occur without a server response.
 

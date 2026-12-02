@@ -115,7 +115,6 @@ export type StatementSnapshot =
 
 export interface StatementRequest {
   statement: string;
-  statement_id?: string;
   timeout_seconds?: number;
   format: ResultFormat;
 }

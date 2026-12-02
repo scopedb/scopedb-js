@@ -33,7 +33,6 @@ export interface WaitOptions extends RequestOptions {
 }
 
 export class Statement {
-  private statementIdValue?: string;
   private maxElapsedSeconds?: number;
 
   private constructor(
@@ -46,38 +45,18 @@ export class Statement {
     return new Statement(client, statementText);
   }
 
-  withStatementId(statementId: string): this {
-    this.statementIdValue = statementId;
-    return this;
-  }
-
   withMaxElapsedSeconds(seconds: number): this {
     this.maxElapsedSeconds = durationLimit(seconds);
     return this;
   }
 
-  /** @deprecated Estimated execution limits are unsupported. Use withMaxElapsedSeconds for a total deadline. */
-  withMaxEstimatedSeconds(_seconds: number): this {
-    throw new ScopeDBError("ConfigInvalid", "estimated execution limits are not supported; use withMaxElapsedSeconds");
-  }
-
   async submit(options: RequestOptions = {}): Promise<StatementHandle> {
-    const statementId = this.statementIdValue;
-    try {
-      const snapshot = await this.client.submitStatement({
-        statement: this.statementText,
-        statement_id: statementId,
-        timeout_seconds: this.maxElapsedSeconds,
-        format: "json",
-      }, options);
-      return StatementHandle.create(
-        this.client,
-        statementId ?? snapshot.statement_id,
-        snapshot,
-      );
-    } catch (cause) {
-      throw attachStatementId(cause, statementId, options.signal);
-    }
+    const snapshot = await this.client.submitStatement({
+      statement: this.statementText,
+      timeout_seconds: this.maxElapsedSeconds,
+      format: "json",
+    }, options);
+    return StatementHandle.create(this.client, snapshot.statement_id, snapshot);
   }
 
   async execute(options: WaitOptions = {}): Promise<ResultSet> {

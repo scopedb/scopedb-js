@@ -1,6 +1,6 @@
 # Upgrade from 0.3 to 0.4
 
-Version 0.4 changes object creation, Catalog version preconditions, and Append outcome names, and adds strict record encoding. Applications upgrading from 0.2 should first follow [Upgrade from 0.2 to 0.3](migration-0.3.md).
+Version 0.4 changes object creation, Catalog version preconditions, and Append outcome names, and adds strict record encoding. Applications upgrading from 0.2 should first follow [Upgrade from 0.2 to 0.3](migration-0.3.md). Applications upgrading to 0.5 should also follow [Upgrade from 0.4 to 0.5](migration-0.5.md).
 
 ## Object creation
 

@@ -77,7 +77,7 @@ Definitions now use snake_case fields and preserve extension fields. An `apply()
 | `StatementStatus*`                  | `StatementSnapshot*`                  |
 | `FetchOptions`                      | `WaitOptions`                         |
 
-Execution limits use positive seconds instead of duration strings. `withMaxElapsedSeconds()` includes queueing time and sends the server's `timeout_seconds` deadline. Estimated limits are no longer supported: remove `withMaxEstimatedSeconds()` calls, which now throw `ConfigInvalid` before submission. Use a total deadline only if that matches the intended limit. Omitted limits use service defaults.
+Execution limits use positive seconds instead of duration strings. `withMaxElapsedSeconds()` includes queueing time and sends the server's `timeout_seconds` deadline. Estimated limits are no longer supported (`withMaxEstimatedSeconds()` is removed in 0.5). Use a total deadline only if that matches the intended limit. Omitted limits use service defaults.
 
 ```ts
 const handle = await client.statement("SELECT 1 AS ready")
@@ -91,7 +91,7 @@ console.log(result.toObjects());
 
 `cancel()` now returns a complete snapshot. A query can finish before cancellation takes effect; pending or running states still need `wait()`. Confirmed cancellation makes `wait()` throw a `ScopeDBError` with `kind === "StatementCancelled"`. Aborting a local signal only stops waiting.
 
-When matching snapshots directly, read `failed.error` instead of `failed.message`. Cancelled snapshots no longer carry a message. Keep the handle when recovering from a failed status read; do not resubmit the whole statement. For a submission whose response might be lost, supply a known UUID with `withStatementId()` and reconcile through `client.statementHandle(id)`.
+When matching snapshots directly, read `failed.error` instead of `failed.message`. Cancelled snapshots no longer carry a message. Keep the handle when recovering from a failed status read; do not resubmit the whole statement. (In 0.5, the server assigns statement IDs on submission; see [Upgrade from 0.4 to 0.5](migration-0.5.md).)
 
 ## Review write deadlines and delivery reports
 

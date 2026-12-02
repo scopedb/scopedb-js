@@ -242,7 +242,7 @@ async function handleRequest(request, response) {
     }
     const body = gunzipSync(Buffer.concat(chunks)).toString("utf8");
     let result;
-    if (request.url === "/v1/statements") {
+    if (request.url === "/v1/statements?format=json") {
       assert.equal(JSON.parse(body).statement, "SELECT 1 AS ready");
       result = {
         status: "finished",
