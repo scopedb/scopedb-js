@@ -4,6 +4,8 @@ All significant changes to the ScopeDB JavaScript SDK are documented in this fil
 
 ## Unreleased
 
+## v0.5.0 (2026-12-05)
+
 ### Breaking Changes
 
 * Remove `Statement.withStatementId()` and `Statement.withMaxEstimatedSeconds()`. The server assigns statement IDs on submission, so failed submissions leave `error.statementId` as `undefined`; post-submission errors and `StatementHandle.statementId` retain the server-assigned ID. Replace estimated limits with `withMaxElapsedSeconds()` only when a total deadline is intended. See [Upgrade from 0.4 to 0.5](docs/migration-0.5.md).
