@@ -16,8 +16,19 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Client, ScopeDBError } from "../src/index.js";
+import { type CatalogTable, Client, ScopeDBError } from "../src/index.js";
 import { jsonResponse, makeFetchStub, requestBodyText } from "./helpers.js";
+
+function tableWithAnalyzer(analyzer: unknown) {
+  return {
+    name: "events",
+    columns: [{
+      name: "message",
+      data_type: "string" as const,
+      indexes: [{ type: "search" as const, analyzer, future_option: 42 }],
+    }],
+  };
+}
 
 describe("Catalog and Table.catalog()", () => {
   it("previews a replacement and applies it with the opaque version and escaped identity", async () => {
@@ -148,16 +159,10 @@ describe("Catalog and Table.catalog()", () => {
     for (const badDef of [
       { name: "events", columns: "invalid" },
       { name: "events", storage: null },
-      {
-        name: "events",
-        columns: [
-          {
-            name: "message",
-            data_type: "string",
-            indexes: [{ type: "search", analyzer: null }],
-          },
-        ],
-      },
+      ...[
+        "english", "", 123, [], { unknown: true },
+        { patterns: ["a"], extra: true }, { patterns: "a" }, { patterns: [1] },
+      ].map(tableWithAnalyzer),
     ]) {
       const badClient = new Client("https://example.com", {
         fetch: async () => jsonResponse(200, badDef, { ETag: '"v1"' }),
@@ -165,6 +170,65 @@ describe("Catalog and Table.catalog()", () => {
       await assert.rejects(badClient.table("events").catalog().get(), ScopeDBError);
     }
   });
+
+  for (const [name, analyzer, defaultAnalyzer] of [
+    ["null", null, true],
+    ["empty object", {}, true],
+    ["legacy log", "log", true],
+    ["empty patterns", { patterns: [] }, false],
+    ["custom patterns", { patterns: ["[A-Za-z0-9_]+", "req-[0-9]+"] }, false],
+  ] as const) {
+    it(`normalizes the ${name} search analyzer across GET and PUT`, async () => {
+      const input = tableWithAnalyzer(analyzer);
+      const original = structuredClone(input);
+      const { fn, calls } = makeFetchStub([
+        jsonResponse(200, input, { ETag: '"v1"' }),
+        jsonResponse(200, {
+          before: input, after: { ...input, comment: "updated" }, destructive: false,
+        }, { ETag: '"v2"' }),
+      ]);
+      const resource = new Client("https://example.com", { fetch: fn }).table("events").catalog();
+      const snapshot = await resource.get();
+      // JavaScript callers may still supply legacy analyzer values.
+      const mutation = await resource.apply(input as CatalogTable);
+      assert.deepEqual(input, original);
+      assert.equal(calls[1]!.init?.method, "PUT");
+      const sent = JSON.parse(requestBodyText(calls[1]!.init)) as CatalogTable;
+      for (const table of [snapshot.definition, mutation.before, mutation.after, sent]) {
+        const index = table?.columns?.[0]?.indexes?.[0];
+        assert.ok(index);
+        assert.equal(index["future_option"], 42);
+        if (defaultAnalyzer) {
+          assert.equal(index.analyzer, undefined);
+          assert.equal("analyzer" in index, false);
+        } else {
+          assert.deepEqual(index.analyzer, analyzer);
+        }
+      }
+    });
+  }
+
+  for (const [method, status, code] of [
+    ["PUT", 400, "internal_server_error"],
+    ["PUT", 412, "bad_request"],
+    ["PUT", 400, ""],
+    ["GET", 503, "bad_request"],
+  ] as const) {
+    it(`treats an inconsistent ${method} ${status} (${code || "empty code"}) as non-retryable`, async () => {
+      const { fn } = makeFetchStub([jsonResponse(status, {
+        error: { code, message: code ? "mismatch" : "empty code" },
+      })]);
+      const resource = new Client("https://example.com", { fetch: fn }).table("events").catalog();
+      const request = method === "GET" ? resource.get() : resource.apply({ name: "events" });
+      await assert.rejects(request, (error) => {
+        assert.ok(error instanceof ScopeDBError);
+        assert.equal(error.httpStatus, status);
+        assert.equal(error.catalogOutcome, method === "PUT" ? "unknown" : undefined);
+        assert.equal(error.retryable, false);
+        return true;
+      });
+    });
+  }
 
   it("classifies catalogOutcome across unreadable, gateway, coded, and timed-out mutations", async (t) => {
     // Unreadable 200 response on delete -> unknown outcome

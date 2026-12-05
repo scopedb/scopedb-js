@@ -123,6 +123,36 @@ describe("Client error mapping", () => {
     assert.equal(requests, 2);
   });
 
+  it("discards empty error codes from modern and legacy envelopes", async () => {
+    const empty = { code: "", message: "empty code" };
+    for (const body of [{ error: empty }, empty]) {
+      const { fn } = makeFetchStub([jsonResponse(400, body)]);
+      const client = new Client("https://example.com", { fetch: fn });
+      await assert.rejects(client.statementHandle("stmt-1").refresh(), (error) => {
+        assert.ok(error instanceof ScopeDBError);
+        assert.equal(error.httpStatus, 400);
+        assert.equal(error.code, undefined);
+        return true;
+      });
+    }
+  });
+
+  it("treats inconsistent modern error envelopes as non-retryable", async () => {
+    for (const [status, error] of [
+      [503, { code: "bad_request", message: "oops" }],
+      [429, { code: "too_many_requests" }],
+    ] as const) {
+      const { fn } = makeFetchStub([jsonResponse(status, { error })]);
+      const client = new Client("https://example.com", { fetch: fn });
+      await assert.rejects(client.statementHandle("stmt-1").refresh(), (err) => {
+        assert.ok(err instanceof ScopeDBError);
+        assert.equal(err.httpStatus, status);
+        assert.equal(err.retryable, false);
+        return true;
+      });
+    }
+  });
+
   it("preserves nested server errors and response metadata", async () => {
     const response = new Response(
       JSON.stringify({

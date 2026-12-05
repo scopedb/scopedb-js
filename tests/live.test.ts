@@ -103,7 +103,7 @@ test(
         client.query("SELECT UNKNOWN_FUNCTION()"),
         (e: unknown) => {
           assert.ok(e instanceof ScopeDBError);
-          assert.equal(e.code, "statement_failed");
+          assert.equal(e.code, "bad_request");
           assert.ok(e.message);
           return true;
         },
@@ -128,7 +128,7 @@ test(
           {
             name: "message",
             data_type: "string",
-            indexes: [{ type: "search", analyzer: "log" }],
+            indexes: [{ type: "search" }],
           },
           { name: "doubled", data_type: "int", expression: "id * 2" },
         ],

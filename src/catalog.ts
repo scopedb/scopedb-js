@@ -44,13 +44,21 @@ export interface CatalogSchema {
   tables?: CatalogTable[];
   views?: CatalogView[];
 }
+export interface CatalogSearchAnalyzer {
+  patterns: string[];
+}
+export interface CatalogColumnIndex {
+  [extension: string]: unknown;
+  type: "search";
+  analyzer?: CatalogSearchAnalyzer;
+}
 export interface CatalogColumn {
   [extension: string]: unknown;
   name: string;
   data_type: DataType;
   expression?: string | null;
   comment?: string | null;
-  indexes?: Array<{ type: "search"; analyzer?: "log" }>;
+  indexes?: CatalogColumnIndex[];
 }
 export interface CatalogTable {
   [extension: string]: unknown;
@@ -188,6 +196,40 @@ export class Catalog {
   }
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === null || prototype === Object.prototype;
+}
+
+function isDefaultAnalyzer(value: unknown): boolean {
+  return value === null || value === "log" ||
+    (isPlainObject(value) && Object.keys(value).length === 0);
+}
+
+/** @internal */
+export function normalizeCatalogDefinition(definition: unknown, path: string[]): unknown {
+  const hierarchy = ["databases", "schemas", "tables", "columns", "indexes"];
+  const kind = path.at(-2);
+  if (kind === "views") return definition;
+
+  function normalize(value: unknown, depth: number): unknown {
+    if (!isPlainObject(value)) return value;
+    const child = hierarchy[depth];
+    if (child === undefined) {
+      if (!isDefaultAnalyzer(value["analyzer"])) return value;
+      const index = { ...value };
+      delete index["analyzer"];
+      return index;
+    }
+    const children = value[child];
+    return Array.isArray(children)
+      ? { ...value, [child]: children.map((item) => normalize(item, depth + 1)) }
+      : value;
+  }
+  return normalize(definition, kind === undefined ? 0 : hierarchy.indexOf(kind) + 1);
+}
+
 // Validate modeled fields without rebuilding objects: extensions survive a
 // read/modify/write cycle at every level, including future index/storage fields.
 /** @internal */
@@ -289,10 +331,16 @@ function definition(value: unknown, kind: string, name?: string): void {
         "indexes",
         (value) =>
           Array.isArray(value) && value.every((index) => {
-            const fields = record(index, "index");
-            return fields["type"] === "search" &&
-              (fields["analyzer"] === undefined ||
-                fields["analyzer"] === "log");
+            if (!isPlainObject(index) || index["type"] !== "search") return false;
+            const analyzer = index["analyzer"];
+            if (analyzer === undefined) return true;
+            if (isDefaultAnalyzer(analyzer)) {
+              delete index["analyzer"];
+              return true;
+            }
+            return isPlainObject(analyzer) &&
+              Object.keys(analyzer).every((key) => key === "patterns") &&
+              strings(analyzer["patterns"]);
           }),
       );
       break;

@@ -240,6 +240,25 @@ describe("Table.append — request and response contracts", () => {
     });
   }
 
+  it("allows retry only for a confirmed modern HTTP 429 rejection", async () => {
+    for (const [error, outcome, retryable] of [
+      [{ code: "too_many_requests", message: "busy" }, "failed", true],
+      [{ code: "", message: "busy" }, "ambiguous", false],
+      [{ code: "too_many_requests" }, "ambiguous", false],
+      [{ code: "bad_request", message: "oops" }, "ambiguous", false],
+    ] as const) {
+      const { fn } = makeFetchStub([jsonResponse(429, { error })]);
+      const table = new Client("https://example.com", { fetch: fn }).table("events");
+      await assert.rejects(table.append('{"id":1}'), (err) => {
+        assert.ok(err instanceof AppendRowsError);
+        assert.equal(err.httpStatus, 429);
+        assert.equal(err.outcome, outcome);
+        assert.equal(err.retryable, retryable);
+        return true;
+      });
+    }
+  });
+
   it("preserves row-level rejection details and classifies HTTP 408 / 503 / unreadable bodies", async () => {
     const cause = new Error("response body interrupted");
     const unreadable = new Response(

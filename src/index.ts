@@ -70,11 +70,13 @@ export type { TableOptions } from "./table.js";
 export { Catalog, CatalogResource } from "./catalog.js";
 export type {
   CatalogColumn,
+  CatalogColumnIndex,
   CatalogDatabase,
   CatalogDocument,
   CatalogOptions,
   CatalogResult,
   CatalogSchema,
+  CatalogSearchAnalyzer,
   CatalogSnapshot,
   CatalogTable,
   CatalogView,

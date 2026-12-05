@@ -159,7 +159,7 @@ export function failedStatus(
     statement_id: statementId,
     created_at: "2024-01-01T00:00:00Z",
     progress: emptyProgress(),
-    error: error ?? { code: "statement_failed", message },
+    error: error ?? { code: "bad_request", message },
   };
 }
 

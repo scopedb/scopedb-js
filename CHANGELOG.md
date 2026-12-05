@@ -4,10 +4,15 @@ All significant changes to the ScopeDB JavaScript SDK are documented in this fil
 
 ## Unreleased
 
+### Breaking Changes
+
+* Remove `Statement.withStatementId()` and `Statement.withMaxEstimatedSeconds()`. The server assigns statement IDs on submission, so failed submissions leave `error.statementId` as `undefined`; post-submission errors and `StatementHandle.statementId` retain the server-assigned ID. Replace estimated limits with `withMaxElapsedSeconds()` only when a total deadline is intended. See [Upgrade from 0.4 to 0.5](docs/migration-0.5.md).
+* Change `CatalogColumnIndex.analyzer` from `"log"` to `CatalogSearchAnalyzer` (`{ patterns: string[] }`). Omit `analyzer` for the default search tokenization patterns, or set `{ patterns }` for custom regular-expression patterns. See [Upgrade from 0.4 to 0.5](docs/migration-0.5.md#update-catalog-search-index-analyzers).
+
 ### Bug Fixes
 
-* Send `withMaxElapsedSeconds()` as the supported `timeout_seconds` server deadline. Deprecate `withMaxEstimatedSeconds()`, which now throws `ConfigInvalid` before submission instead of silently sending an unsupported limit; remove it or use a total deadline as described in [query configuration](docs/usage.md#track-or-cancel-a-query).
-* Treat every HTTP 5xx statement submission response as an unknown execution outcome, including structured error responses. Such failures are not retryable by resubmitting the statement; inspect the existing statement ID when available.
+* Send `withMaxElapsedSeconds()` as the supported `timeout_seconds` server deadline and pass `format=json` in the statement submission query string.
+* Restrict retryable statement submission failures to validated coded HTTP 429 admission refusals (with `serverRetryable !== false`), rejecting uncoded proxy responses, empty error codes, HTTP 408, HTTP 5xx, other HTTP 4xx, and inconsistent modern error envelopes across HTTP endpoints.
 
 ## v0.4.0 (2026-11-02)
 

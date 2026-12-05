@@ -33,34 +33,21 @@ import {
 const noDelay = { initialDelayMs: 0, maxDelayMs: 0 };
 
 describe("Statement.submit", () => {
-  it("rejects unsupported estimated execution limits before sending", () => {
-    const { fn, calls } = makeFetchStub([]);
-    const client = new Client("https://example.com", { fetch: fn });
-    assert.throws(() => client.statement("SELECT 1").withMaxEstimatedSeconds(3), (error) => {
-      assert.ok(error instanceof ScopeDBError);
-      assert.equal(error.kind, "ConfigInvalid");
-      assert.match(error.message, /estimated execution limits are not supported/);
-      return true;
-    });
-    assert.equal(calls.length, 0);
-  });
-
   it("sends POST /v1/statements with gzip compression and optional fields", async () => {
-    const status = pendingStatus("custom-id");
-    const { fn, calls } = makeFetchStub([jsonResponse(200, status)]);
+    const status = pendingStatus("server-id");
+    const { fn, calls } = makeFetchStub([jsonResponse(202, status)]);
     const client = new Client("http://localhost:8080", { fetch: fn });
 
     const handle = await client
       .statement("SELECT 1")
-      .withStatementId("custom-id")
       .withMaxElapsedSeconds(60)
       .submit();
 
-    assert.equal(handle.statementId, "custom-id");
+    assert.equal(handle.statementId, status.statement_id);
     assert.equal(handle.snapshot()?.status, "pending");
     assert.equal(calls.length, 1);
     const call = calls[0]!;
-    assert.ok(call.url.endsWith("/v1/statements"));
+    assert.ok(call.url.endsWith("/v1/statements?format=json"));
     assert.equal((call.init as RequestInit).method, "POST");
     const headers = new Headers(call.init?.headers);
     assert.equal(headers.get("Content-Encoding"), "gzip");
@@ -68,48 +55,62 @@ describe("Statement.submit", () => {
 
     const body = parseJsonRequestBody(call.init) as Record<string, unknown>;
     assert.equal(body["statement"], "SELECT 1");
-    assert.equal(body["statement_id"], "custom-id");
+    assert.equal(body["statement_id"], undefined);
     assert.equal(body["timeout_seconds"], 60);
     assert.equal(body["max_elapsed_seconds"], undefined);
     assert.equal(body["max_estimated_seconds"], undefined);
     assert.equal(body["format"], "json");
   });
 
-  it("keeps the statement ID captured for each submission", async () => {
+  for (const [status, snapshot] of [
+    [202, pendingStatus()],
+    [202, runningStatus()],
+    [200, finishedStatus(emptyResultSet())],
+    [200, failedStatus("invalid statement")],
+    [200, cancelledStatus()],
+  ] as const) {
+    it(`accepts HTTP ${status} with a ${snapshot.status} submission snapshot`, async () => {
+      const { fn } = makeFetchStub([jsonResponse(status, snapshot)]);
+      const client = new Client("https://example.com", { fetch: fn });
+      const handle = await client.statement("SELECT 1").submit();
+      assert.deepEqual(handle.snapshot(), snapshot);
+    });
+  }
+
+  it("captures each server-assigned ID when reusing a statement", async () => {
     const started = new Deferred<void>();
-    const response = new Deferred<Response>();
+    const firstResponse = new Deferred<Response>();
+    let requests = 0;
     const client = new Client("https://example.com", {
       fetch: async () => {
-        started.resolve();
-        return response.promise;
+        if (++requests === 1) {
+          started.resolve();
+          return firstResponse.promise;
+        }
+        return jsonResponse(202, pendingStatus(`stmt-${requests}`));
       },
     });
-    const statement = client.statement("SELECT 1").withStatementId("stmt-a");
-    const submitting = statement.submit();
+    const statement = client.statement("SELECT 1");
+    const first = statement.submit();
     await started.promise;
-    statement.withStatementId("stmt-b");
-    response.resolve(jsonResponse(200, pendingStatus("stmt-a")));
-
-    const handle = await submitting;
-    assert.equal(handle.statementId, "stmt-a");
-    assert.equal(handle.snapshot()?.statement_id, "stmt-a");
+    const second = await statement.submit();
+    firstResponse.resolve(jsonResponse(202, pendingStatus("stmt-1")));
+    const handles = [await first, second, await statement.submit()];
+    assert.deepEqual(handles.map((handle) => handle.statementId), ["stmt-1", "stmt-2", "stmt-3"]);
+    for (const handle of handles) {
+      assert.equal(handle.snapshot()?.statement_id, handle.statementId);
+    }
   });
 
   it("accepts equivalent UUID spellings for statement handles", async () => {
     const canonical = "01890a5d-4ac8-7c3f-b8a2-2f50f2dca7c4";
-    for (const supplied of [canonical.toUpperCase(), canonical.replaceAll("-", "")]) {
-      const { fn } = makeFetchStub([
-        jsonResponse(200, pendingStatus(canonical)),
-        jsonResponse(200, runningStatus(canonical)),
-      ]);
+    for (const supplied of [canonical.toUpperCase(), canonical.replaceAll("-", ""), `{${canonical}}`]) {
+      const { fn, calls } = makeFetchStub([jsonResponse(200, runningStatus(canonical))]);
       const client = new Client("https://example.com", { fetch: fn });
-      const handle = await client
-        .statement("SELECT 1")
-        .withStatementId(supplied)
-        .submit();
-
+      const handle = client.statementHandle(supplied);
       assert.equal(handle.statementId, canonical);
       assert.equal((await handle.refresh()).statement_id, canonical);
+      assert.ok(calls[0]!.url.endsWith(`/statements/${canonical}?format=json`));
     }
   });
 });
@@ -297,6 +298,29 @@ describe("StatementHandle.wait and cancel", () => {
     );
   });
 
+  for (const failure of [
+    {
+      code: "bad_request",
+      message: "invalid query",
+      details: { annotations: [{ start: 7, end: 23, message: "unknown function" }] },
+    },
+    { code: "statement_timeout", message: "timed out", details: { timeout_seconds: 10 } },
+    { code: "internal_server_error", message: "execution failed", details: { phase: "execute" } },
+  ]) {
+    it(`preserves ${failure.code} details from a failed snapshot`, async () => {
+      const { fn } = makeFetchStub([jsonResponse(200, failedStatus(failure.message, "stmt-1", failure))]);
+      const client = new Client("https://example.com", { fetch: fn });
+      await assert.rejects(client.query("SELECT 1"), (error) => {
+        assert.ok(error instanceof ScopeDBError);
+        assert.equal(error.kind, "StatementFailed");
+        assert.equal(error.code, failure.code);
+        assert.deepEqual(error.details, failure.details);
+        assert.deepEqual(error.statementDetails, failure);
+        return true;
+      });
+    });
+  }
+
   it("rejects an unknown statement status instead of polling again", async () => {
     const malformed = { ...pendingStatus(), status: "paused" };
     const { fn, calls } = makeFetchStub([jsonResponse(200, malformed)]);
@@ -409,6 +433,41 @@ describe("Statement recovery and cancellation signals", () => {
     });
   }
 
+  for (const [status, body, retryable] of [
+    [429, { error: { code: "too_many_requests", message: "busy" } }, true],
+    [429, { error: { code: "future_refusal", message: "busy" } }, true],
+    [429, { error: { code: "too_many_requests", message: "busy", retryable: false } }, false],
+    [429, { error: { code: "", message: "busy" } }, false],
+    [429, { code: "", message: "busy" }, false],
+    [429, { error: { message: "missing code" } }, false],
+    [429, { message: "busy" }, false],
+    [429, { detail: "proxy limit" }, false],
+    [429, { error: { code: "bad_request", message: "inconsistent" } }, false],
+    [429, { error: { code: "internal_server_error", message: "inconsistent" } }, false],
+    [429, { error: { code: "unavailable", message: "inconsistent" } }, false],
+    [429, { error: { code: "too_many_requests" } }, false],
+    [408, { error: { code: "request_timeout", message: "slow body", retryable: true } }, false],
+    [408, { message: "slow body" }, false],
+    [503, { error: { code: "service_unavailable", message: "draining" } }, false],
+    [503, { code: "unavailable", message: "draining", retryable: true }, false],
+    [400, { error: { code: "bad_request", message: "bad sql", retryable: true } }, false],
+  ] as const) {
+    it(`classifies submission retryability through submit and query for ${status} ${JSON.stringify(body)}`, async () => {
+      const { fn, calls } = makeFetchStub([jsonResponse(status, body), jsonResponse(status, body)]);
+      const client = new Client("https://example.com", { fetch: fn });
+      for (const op of [() => client.statement("SELECT 1").submit(), () => client.query("SELECT 1")]) {
+        await assert.rejects(op, (error) => {
+          assert.ok(error instanceof ScopeDBError);
+          assert.equal(error.httpStatus, status);
+          assert.equal(error.retryable, retryable);
+          assert.equal(error.statementId, undefined);
+          return true;
+        });
+      }
+      assert.equal(calls.length, 2);
+    });
+  }
+
   it("keeps structured HTTP 503 submissions ambiguous through submit and query", async () => {
     const { fn, calls } = makeFetchStub([
       jsonResponse(503, { code: "unavailable", message: "draining" }),
@@ -509,32 +568,17 @@ describe("Statement recovery and cancellation signals", () => {
     });
   }
 
-  it("retains the caller's statement ID after a lost submission acknowledgement", async () => {
-    const id = "aabbccdd-1111-2222-3333-444455556666";
-    const methods: Array<string | undefined> = [];
-    const client = new Client("https://example.com", {
-      fetch: async (url, init) => {
-        methods.push(init?.method);
-        if (init?.method === "POST") throw new TypeError("acknowledgement lost");
-        assert.ok(String(url).endsWith(`/statements/${id}?format=json`));
-        return jsonResponse(200, finishedStatus(emptyResultSet(), id));
-      },
+  it("retains the server-assigned ID when execute fails after submission", async () => {
+    const { fn } = makeFetchStub([
+      jsonResponse(202, runningStatus("server-id")),
+      jsonResponse(503, { code: "unavailable", message: "draining" }),
+    ]);
+    const client = new Client("https://example.com", { fetch: fn });
+    await assert.rejects(client.statement("SELECT 1").execute(noDelay), (error) => {
+      assert.ok(error instanceof ScopeDBError);
+      assert.equal(error.statementId, "server-id");
+      return true;
     });
-    let statementId: string | undefined;
-    await assert.rejects(
-      client.statement("SELECT 1").withStatementId(`{${id.toUpperCase()}}`).submit(),
-      (error) => {
-        assert.ok(error instanceof ScopeDBError);
-        assert.equal(error.code, "statement_submission_outcome_unknown");
-        assert.equal(error.retryable, false);
-        assert.equal(error.statementId, id);
-        statementId = error.statementId;
-        return true;
-      },
-    );
-    assert.ok(statementId);
-    assert.equal((await client.statementHandle(statementId).wait()).numRows(), 0);
-    assert.deepEqual(methods, ["POST", "GET"]);
   });
 
   for (const operation of ["query", "submit", "cancel", "refresh"] as const) {
@@ -557,7 +601,7 @@ describe("Statement recovery and cancellation signals", () => {
       const pending = operation === "query"
         ? client.query("SELECT 1", options)
         : operation === "submit"
-        ? client.statement("SELECT 1").withStatementId("stmt-1").submit(options)
+        ? client.statement("SELECT 1").submit(options)
         : operation === "cancel"
         ? client.statementHandle("stmt-1").cancel(options)
         : client.statementHandle("stmt-1").refresh(options);

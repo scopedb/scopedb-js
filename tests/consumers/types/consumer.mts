@@ -14,7 +14,13 @@
  * limitations under the License.
  */
 
-import { Client, type AppendRowsResult, type AppendDeliveryReport } from "scopedb";
+import {
+  Client,
+  type AppendDeliveryReport,
+  type AppendRowsResult,
+  type CatalogColumnIndex,
+  type CatalogSearchAnalyzer,
+} from "scopedb";
 
 // The same caller must type-check with Node globals alone and with Web globals alone.
 const endpoint = "https://example.invalid";
@@ -25,6 +31,20 @@ const client = new Client(endpoint, {
 });
 new Client(endpoint, { headers: { "X-Application": "consumer" } });
 new Client(endpoint, { headers: [["X-Application", "consumer"]] });
+
+const statement = client.statement("SELECT 1");
+// @ts-expect-error Statement IDs are assigned by the server.
+statement.withStatementId("caller-id");
+// @ts-expect-error Estimated execution limits are unsupported.
+statement.withMaxEstimatedSeconds(1);
+
+const analyzer = { patterns: ["[a-z]+"] } satisfies CatalogSearchAnalyzer;
+([
+  { type: "search" },
+  { type: "search", analyzer },
+  // @ts-expect-error The default search analyzer is represented by omission.
+  { type: "search", analyzer: "log" },
+] satisfies CatalogColumnIndex[]);
 
 const rows = await client.query("SELECT 1 AS ready", {
   signal: AbortSignal.timeout(1_000),
