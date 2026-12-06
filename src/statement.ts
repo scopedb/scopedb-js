@@ -16,7 +16,7 @@
 
 import type { Client, RequestOptions } from "./client.js";
 import { ScopeDBError } from "./errors.js";
-import type { StatementSnapshot } from "./protocol.js";
+import type { StatementCancelResult, StatementSnapshot } from "./protocol.js";
 import { statementIsTerminated } from "./protocol.js";
 import { ResultSet } from "./result.js";
 import {
@@ -79,6 +79,7 @@ export class Statement {
 
 export class StatementHandle {
   private currentSnapshot?: StatementSnapshot;
+  private cancelResult?: StatementCancelResult;
   private nextObservation = 0;
   private appliedObservation = 0;
   readonly statementId: string;
@@ -143,7 +144,15 @@ export class StatementHandle {
       delayMs = Math.min(delayMs, maxDelayMs);
       for (;;) {
         options.signal?.throwIfAborted();
-        const snapshot = await this.refresh(options);
+        this.throwIfCancelled(this.currentSnapshot);
+        let snapshot: StatementSnapshot;
+        try {
+          snapshot = await this.refresh(options);
+        } catch (cause) {
+          if (!options.signal?.aborted) this.throwIfCancelled(this.currentSnapshot);
+          throw cause;
+        }
+        this.throwIfCancelled(snapshot);
         switch (snapshot.status) {
           case "finished":
             return ResultSet.fromStatementResultSet(snapshot.result_set);
@@ -169,20 +178,35 @@ export class StatementHandle {
     }
   }
 
-  /** Requests cancellation and returns the observed state, which may still be running or already finished/failed. */
-  async cancel(options: RequestOptions = {}): Promise<StatementSnapshot> {
+  private throwIfCancelled(snapshot: StatementSnapshot | undefined): void {
     if (
-      this.currentSnapshot !== undefined &&
-      statementIsTerminated(this.currentSnapshot)
+      this.cancelResult?.status === "cancelled" &&
+      (snapshot === undefined || !statementIsTerminated(snapshot))
     ) {
-      return structuredClone(this.currentSnapshot);
+      throw new ScopeDBError("StatementCancelled", `statement ${this.statementId} is cancelled`);
     }
+  }
+
+  /** Requests cancellation and returns the statement ID and terminal status. Use wait() for result or failure details. */
+  async cancel(options: RequestOptions = {}): Promise<StatementCancelResult> {
+    const current = this.currentSnapshot;
+    if (current !== undefined && statementIsTerminated(current)) {
+      return { statement_id: current.statement_id, status: current.status };
+    }
+    if (this.cancelResult !== undefined) return { ...this.cancelResult };
     const observation = ++this.nextObservation;
     try {
-      return this.remember(
-        await this.client.cancelStatement(this.statementId, options),
-        observation,
-      );
+      const { result, snapshot } = await this.client.cancelStatement(this.statementId, options);
+      if (canonicalStatementId(result.statement_id) !== this.statementId) {
+        throw new ScopeDBError("Unexpected", "statement response ID does not match the handle");
+      }
+      const latest = this.currentSnapshot;
+      if (latest !== undefined && statementIsTerminated(latest)) {
+        return { statement_id: latest.statement_id, status: latest.status };
+      }
+      this.cancelResult = { statement_id: result.statement_id, status: result.status };
+      if (snapshot !== undefined) this.remember(snapshot, observation);
+      return { ...this.cancelResult };
     } catch (cause) {
       throw attachStatementId(cause, this.statementId, options.signal);
     }
@@ -199,6 +223,9 @@ export class StatementHandle {
       );
     }
     const previous = this.currentSnapshot;
+    if (this.cancelResult !== undefined && !statementIsTerminated(snapshot)) {
+      return previous === undefined ? structuredClone(snapshot) : this.snapshot()!;
+    }
     // Concurrent refresh/cancel responses may arrive out of order. Terminal
     // results stay cached even after the server expires its saved result.
     if (previous !== undefined) {

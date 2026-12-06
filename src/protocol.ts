@@ -70,6 +70,13 @@ export interface StatementEstimatedProgress extends StatementProgress {
   nanos_from_started: number;
 }
 
+export type StatementCancelStatus = "cancelled" | "finished" | "failed";
+
+export interface StatementCancelResult {
+  statement_id: string;
+  status: StatementCancelStatus;
+}
+
 interface StatementSnapshotBase {
   statement_id: string;
   created_at: string;
@@ -141,7 +148,9 @@ export interface AppendRowsErrorPayload {
   row_errors_truncated: boolean;
 }
 
-export function statementIsTerminated(status: StatementSnapshot): boolean {
+export function statementIsTerminated(
+  status: StatementSnapshot,
+): status is StatementSnapshotFinished | StatementSnapshotFailed | StatementSnapshotCancelled {
   return (
     status.status === "finished" ||
     status.status === "failed" ||

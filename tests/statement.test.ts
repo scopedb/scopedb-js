@@ -161,7 +161,8 @@ describe("StatementHandle.refresh and snapshot", () => {
       const refreshing = handle.refresh();
       await started.promise;
       const cancelled = await handle.cancel();
-      cancelled.progress.compute_seconds = 999;
+      assert.deepEqual(cancelled, { statement_id: "stmt-1", status: terminal.status });
+      cancelled.statement_id = "changed";
       response.resolve(jsonResponse(200, runningStatus()));
 
       assert.equal((await refreshing).status, terminal.status);
@@ -355,8 +356,8 @@ describe("StatementHandle.wait and cancel", () => {
       assert.equal(calls.length, 1);
       assert.ok(calls[0]!.url.endsWith("/v1/statements/stmt-1/cancel"));
       assert.equal((calls[0]!.init as RequestInit).method, "POST");
-      assert.equal(first.status, terminal.status);
-      assert.equal(second.status, terminal.status);
+      assert.deepEqual(first, { statement_id: "stmt-1", status: terminal.status });
+      assert.deepEqual(second, first);
     }
   });
 
@@ -370,13 +371,13 @@ describe("StatementHandle.wait and cancel", () => {
     const { fn, calls } = makeFetchStub([jsonResponse(200, response)]);
     const handle = new Client("https://example.com", { fetch: fn })
       .statementHandle("stmt-1");
-    assert.deepEqual(await handle.cancel(), response);
+    assert.deepEqual(await handle.cancel(), { statement_id: "stmt-1", status: "finished" });
     assert.equal(handle.snapshot()?.progress?.compute_seconds, 0.125);
     assert.equal((await handle.wait()).toObjects()[0]?.["id"], 7n);
     assert.equal(calls.length, 1);
   });
 
-  it("preserves complete failure details after a cancellation still observes running", async () => {
+  it("fetches complete failure details after a slim failed cancellation response", async () => {
     const failure = {
       ...failedStatus("later failure"),
       error: {
@@ -385,16 +386,16 @@ describe("StatementHandle.wait and cancel", () => {
         details: { phase: "commit" },
       },
     };
-    const client = new Client("https://example.com", {
-      fetch: async (_url, init) =>
-        jsonResponse(200, init?.method === "POST" ? runningStatus() : failure),
-    });
+    const result = { statement_id: "stmt-1", status: "failed" };
+    const { fn, calls } = makeFetchStub([jsonResponse(200, result), jsonResponse(200, failure)]);
+    const client = new Client("https://example.com", { fetch: fn });
     const handle = client.statementHandle("stmt-1");
-    assert.equal((await handle.cancel()).status, "running");
+    assert.deepEqual(await handle.cancel(), result);
     await assert.rejects(handle.wait(), (error) => {
       assert.ok(error instanceof ScopeDBError);
       assert.equal(error.kind, "StatementFailed");
       assert.equal(error.code, "future_failure");
+      assert.deepEqual(error.statementDetails, failure.error);
       assert.deepEqual(error.details, { phase: "commit" });
       return true;
     });
@@ -403,7 +404,80 @@ describe("StatementHandle.wait and cancel", () => {
       (snapshot.error.details as { phase: string }).phase = "changed";
     }
     assert.deepEqual(handle.snapshot(), failure);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1]!.init?.method, "GET");
+    assert.ok(calls[1]!.url.endsWith("/v1/statements/stmt-1"));
   });
+
+  it("caches a slim cancelled result independently of callers and the last snapshot", async () => {
+    const previous = runningStatus();
+    const result = { statement_id: "stmt-1", status: "cancelled" };
+    const { fn, calls } = makeFetchStub([jsonResponse(200, previous), jsonResponse(200, result)]);
+    const handle = new Client("https://example.com", { fetch: fn }).statementHandle("stmt-1");
+    await handle.refresh();
+    const first = await handle.cancel();
+    assert.deepEqual(first, result);
+    first.status = "finished";
+    (await handle.cancel()).statement_id = "changed";
+    assert.deepEqual(await handle.cancel(), result);
+    assert.deepEqual(handle.snapshot(), previous);
+    await assert.rejects(handle.wait(), { name: "ScopeDBError", kind: "StatementCancelled", statementId: "stmt-1" });
+    assert.deepEqual(calls.map(({ init }) => init?.method), ["GET", "POST"]);
+  });
+
+  it("fetches the result set after a slim finished cancellation response", async () => {
+    const result = { statement_id: "stmt-1", status: "finished" };
+    const finished = finishedStatus({
+      metadata: { fields: [{ name: "id", data_type: "int" }], num_rows: 1 },
+      format: "json",
+      rows: [["7"]],
+    });
+    const { fn, calls } = makeFetchStub([jsonResponse(200, result), jsonResponse(200, finished)]);
+    const handle = new Client("https://example.com", { fetch: fn }).statementHandle("stmt-1");
+    assert.deepEqual(await handle.cancel(), result);
+    assert.equal(handle.snapshot(), undefined);
+    assert.deepEqual((await handle.wait()).first(), { id: 7n });
+    assert.deepEqual(calls.map(({ init }) => init?.method), ["POST", "GET"]);
+    assert.ok(calls[1]!.url.endsWith("/v1/statements/stmt-1"));
+  });
+
+  for (const [statement_id, status, message] of [
+    ["another-statement", "cancelled", "statement response ID does not match the handle"],
+    ["", "finished", "statement cancellation response has an invalid body"],
+    ["stmt-1", "running", "statement cancellation response has an invalid body"],
+    ["stmt-1", "unknown", "statement cancellation response has an invalid body"],
+  ]) {
+    it(`rejects cancellation with ID "${statement_id}" and status "${status}" without caching it`, async () => {
+      const valid = { statement_id: "stmt-1", status: "finished" };
+      const { fn } = makeFetchStub([jsonResponse(200, { statement_id, status }), jsonResponse(200, valid)]);
+      const handle = new Client("https://example.com", { fetch: fn }).statementHandle("stmt-1");
+      await assert.rejects(handle.cancel(), { kind: "Unexpected", statementId: "stmt-1", message });
+      assert.deepEqual(await handle.cancel(), valid);
+    });
+  }
+
+  for (const outcome of ["pending", "running", "HTTP 503"]) {
+    it(`stops waiting when an in-flight poll returns ${outcome} after cancellation`, { timeout: 1_000 }, async () => {
+      const started = new Deferred<void>();
+      const response = new Deferred<Response>();
+      const client = new Client("https://example.com", {
+        fetch: async (_url, init) => {
+          if (init?.method === "POST") return jsonResponse(200, { statement_id: "stmt-1", status: "cancelled" });
+          started.resolve();
+          return response.promise;
+        },
+      });
+      const handle = client.statementHandle("stmt-1");
+      const waiting = handle.wait({ initialDelayMs: 2_000, maxDelayMs: 2_000 });
+      await started.promise;
+      await handle.cancel();
+      response.resolve(outcome === "HTTP 503"
+        ? jsonResponse(503, { message: "unavailable" })
+        : jsonResponse(200, outcome === "pending" ? pendingStatus() : runningStatus()));
+      await assert.rejects(waiting, { name: "ScopeDBError", kind: "StatementCancelled", statementId: "stmt-1" });
+      assert.equal(handle.snapshot(), undefined);
+    });
+  }
 });
 
 describe("Statement recovery and cancellation signals", () => {

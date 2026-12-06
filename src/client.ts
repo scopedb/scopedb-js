@@ -24,6 +24,7 @@ import type {
   AppendRowError,
   AppendRowsErrorPayload,
   AppendRowsResult,
+  StatementCancelResult,
   StatementErrorDetails,
   StatementRequest,
   StatementResultSet,
@@ -395,16 +396,25 @@ export class Client {
   async cancelStatement(
     statementId: string,
     options: RequestOptions = {},
-  ): Promise<StatementSnapshot> {
+  ): Promise<{ result: StatementCancelResult; snapshot?: StatementSnapshot }> {
     const url = this.resourceUrl(["statements", statementId, "cancel"]);
-    return expectResponse(
-      await this.requestJson(url, {
-        method: "POST",
-        signal: options.signal,
-      }),
-      isStatementSnapshot,
+    const raw = await this.requestJson(url, {
+      method: "POST",
+      signal: options.signal,
+    });
+    const validated = expectResponse(
+      raw,
+      (value): value is StatementCancelResult =>
+        isRecord(value) && typeof value["statement_id"] === "string" &&
+        value["statement_id"].length > 0 &&
+        (value["status"] === "cancelled" || value["status"] === "finished" ||
+          value["status"] === "failed"),
       "statement cancellation response",
     );
+    return {
+      result: { statement_id: validated.statement_id, status: validated.status },
+      snapshot: isStatementSnapshot(raw) ? raw : undefined,
+    };
   }
 
   private async requestJson<T>(

@@ -95,9 +95,9 @@ const result = await handle.wait();
 ```
 
 - `withMaxElapsedSeconds(seconds)` sets the server's `timeout_seconds` deadline, covering queueing, preparation, and execution.
-- `refresh()` and `cancel()` return the cached snapshot without making a network request once the handle reaches a terminal state (`finished`, `failed`, or `cancelled`).
+- `refresh()` returns the cached snapshot without making a network request once the handle reaches a terminal state (`finished`, `failed`, or `cancelled`), and `cancel()` caches its `StatementCancelResult` without repeating the request once cancelled or terminal.
 - Passing an `AbortSignal` to `wait()`, `query()`, or `execute()` stops local waiting without cancelling the server statement; call `handle.cancel()` to request server-side cancellation.
-- `cancel()` returns the observed state, which may still be running or may already have finished. Inspect that state or call `wait()` for the final result; a cancellation request is not confirmation that a write was rolled back.
+- `cancel()` returns `{ statement_id, status }` where `status` is `"cancelled"`, `"finished"`, or `"failed"`. When `status` is `"finished"` or `"failed"`, call `wait()` or `refresh()` to retrieve the full `ResultSet` or `StatementErrorDetails`; a cancellation request is not confirmation that a write was rolled back.
 - Retain `handle.statementId` to reattach with `client.statementHandle(id)` while the service retains the statement. If polling fails, retry waiting on that handle instead of submitting the SQL again. A query can perform a write, so resubmission can duplicate effects.
 - If `submit()` (or the submission step of `query()` / `execute()`) fails before receiving a snapshot, `error.statementId` is `undefined`. Retry automatically only when `error.retryable` is `true` (a validated HTTP `429` admission refusal where the server permits retry); reconcile possible effects before replaying a mutating statement after transport failures, HTTP `408`, or HTTP `5xx`.
 

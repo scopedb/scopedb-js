@@ -53,6 +53,8 @@ export type {
   StatementErrorDetails,
   StatementEstimatedProgress,
   StatementProgress,
+  StatementCancelResult,
+  StatementCancelStatus,
   StatementSnapshot,
   StatementSnapshotCancelled,
   StatementSnapshotFailed,
