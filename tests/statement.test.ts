@@ -47,7 +47,7 @@ describe("Statement.submit", () => {
     assert.equal(handle.snapshot()?.status, "pending");
     assert.equal(calls.length, 1);
     const call = calls[0]!;
-    assert.ok(call.url.endsWith("/v1/statements?format=json"));
+    assert.ok(call.url.endsWith("/v1/statements"));
     assert.equal((call.init as RequestInit).method, "POST");
     const headers = new Headers(call.init?.headers);
     assert.equal(headers.get("Content-Encoding"), "gzip");
@@ -110,7 +110,7 @@ describe("Statement.submit", () => {
       const handle = client.statementHandle(supplied);
       assert.equal(handle.statementId, canonical);
       assert.equal((await handle.refresh()).statement_id, canonical);
-      assert.ok(calls[0]!.url.endsWith(`/statements/${canonical}?format=json`));
+      assert.ok(calls[0]!.url.endsWith(`/statements/${canonical}`));
     }
   });
 });
@@ -132,7 +132,7 @@ describe("StatementHandle.refresh and snapshot", () => {
       assert.equal(calls.length, 1);
       assert.equal(
         calls[0]!.url,
-        "http://localhost:8080/v1/statements/stmt%2F99?format=json",
+        "http://localhost:8080/v1/statements/stmt%2F99",
       );
       assert.deepEqual(first, terminal);
       assert.deepEqual(second, terminal);
@@ -353,7 +353,7 @@ describe("StatementHandle.wait and cancel", () => {
       const second = await handle.cancel();
 
       assert.equal(calls.length, 1);
-      assert.ok(calls[0]!.url.endsWith("/v1/statements/stmt-1/cancel?format=json"));
+      assert.ok(calls[0]!.url.endsWith("/v1/statements/stmt-1/cancel"));
       assert.equal((calls[0]!.init as RequestInit).method, "POST");
       assert.equal(first.status, terminal.status);
       assert.equal(second.status, terminal.status);
@@ -496,7 +496,7 @@ describe("Statement recovery and cancellation signals", () => {
         fetch: async (url, init) => {
           methods.push(init?.method);
           if (methods.length === 1) return jsonResponse(200, runningStatus());
-          assert.ok(String(url).endsWith("/statements/stmt-1?format=json"));
+          assert.ok(String(url).endsWith("/statements/stmt-1"));
           if (methods.length === 2) {
             if (failure === "transport") throw cause;
             return jsonResponse(

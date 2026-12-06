@@ -339,7 +339,6 @@ export class Client {
     options: RequestOptions = {},
   ): Promise<StatementSnapshot> {
     const url = this.resourceUrl(["statements"]);
-    url.searchParams.set("format", request.format);
     try {
       return expectResponse(
         await this.requestJson(url, {
@@ -382,7 +381,6 @@ export class Client {
     options: RequestOptions = {},
   ): Promise<StatementSnapshot> {
     const url = this.resourceUrl(["statements", statementId]);
-    url.searchParams.set("format", "json");
     return expectResponse(
       await this.requestJson(url, {
         method: "GET",
@@ -399,7 +397,6 @@ export class Client {
     options: RequestOptions = {},
   ): Promise<StatementSnapshot> {
     const url = this.resourceUrl(["statements", statementId, "cancel"]);
-    url.searchParams.set("format", "json");
     return expectResponse(
       await this.requestJson(url, {
         method: "POST",

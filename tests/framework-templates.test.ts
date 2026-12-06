@@ -161,7 +161,7 @@ it("Worker template serves edge read queries and isolates background waitUntil f
 
   globalThis.fetch = async (input) => {
     const url = String(input);
-    if (url.endsWith("/v1/statements?format=json")) {
+    if (url.endsWith("/v1/statements")) {
       return jsonResponse(
         200,
         finishedStatus({
