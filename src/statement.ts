@@ -16,8 +16,8 @@
 
 import type { Client, RequestOptions } from "./client.js";
 import { ScopeDBError } from "./errors.js";
-import type { StatementCancelResult, StatementSnapshot } from "./protocol.js";
-import { statementIsTerminated } from "./protocol.js";
+import type { ChunkedStatementSnapshot, StatementCancelResult, StatementSnapshot } from "./protocol.js";
+import { canonicalStatementId, statementIsTerminated } from "./protocol.js";
 import { ResultSet } from "./result.js";
 import {
   MAX_TIMER_MS,
@@ -50,12 +50,18 @@ export class Statement {
     return this;
   }
 
+  /** Submits for admission only. For immediate chunked results, snapshot() stays undefined until refresh() or wait() fetches the chunks. */
   async submit(options: RequestOptions = {}): Promise<StatementHandle> {
-    const snapshot = await this.client.submitStatement({
+    const submission = await this.client.submitStatement({
       statement: this.statementText,
       timeout_seconds: this.maxElapsedSeconds,
       format: "json",
     }, options);
+    if (submission.kind === "chunked") {
+      const { manifest } = submission;
+      return StatementHandle.create(this.client, manifest.statement_id, undefined, manifest);
+    }
+    const { snapshot } = submission;
     return StatementHandle.create(this.client, snapshot.statement_id, snapshot);
   }
 
@@ -79,6 +85,7 @@ export class Statement {
 
 export class StatementHandle {
   private currentSnapshot?: StatementSnapshot;
+  private pendingChunked?: ChunkedStatementSnapshot;
   private cancelResult?: StatementCancelResult;
   private nextObservation = 0;
   private appliedObservation = 0;
@@ -88,9 +95,17 @@ export class StatementHandle {
     private readonly client: Client,
     statementId: string,
     snapshot?: StatementSnapshot,
+    pendingChunked?: ChunkedStatementSnapshot,
   ) {
     this.statementId = canonicalStatementId(statementId);
-    if (snapshot !== undefined) this.remember(snapshot, 0);
+    if (pendingChunked !== undefined) {
+      if (canonicalStatementId(pendingChunked.statement_id) !== this.statementId) {
+        throw new ScopeDBError("Unexpected", "statement response ID does not match the handle");
+      }
+      this.pendingChunked = structuredClone(pendingChunked);
+    } else if (snapshot !== undefined) {
+      this.remember(snapshot, 0);
+    }
   }
 
   /** @internal */
@@ -98,11 +113,12 @@ export class StatementHandle {
     client: Client,
     statementId: string,
     snapshot?: StatementSnapshot,
+    pendingChunked?: ChunkedStatementSnapshot,
   ): StatementHandle {
-    return new StatementHandle(client, statementId, snapshot);
+    return new StatementHandle(client, statementId, snapshot, pendingChunked);
   }
 
-  /** Returns a caller-owned copy of the latest observation without a request. */
+  /** Returns a caller-owned copy of the latest observation without a request. Immediate chunked completions return undefined until refresh() or wait() fetches the chunks. */
   snapshot(): StatementSnapshot | undefined {
     return this.currentSnapshot === undefined
       ? undefined
@@ -119,6 +135,11 @@ export class StatementHandle {
     }
     const observation = ++this.nextObservation;
     try {
+      if (this.pendingChunked !== undefined) {
+        const hydrated = await this.client.hydrateChunkedStatement(this.statementId, this.pendingChunked, options);
+        this.pendingChunked = undefined;
+        return this.remember(hydrated, observation);
+      }
       return this.remember(
         await this.client.fetchStatement(this.statementId, options),
         observation,
@@ -193,6 +214,9 @@ export class StatementHandle {
     if (current !== undefined && statementIsTerminated(current)) {
       return { statement_id: current.statement_id, status: current.status };
     }
+    if (this.pendingChunked !== undefined) {
+      return { statement_id: this.pendingChunked.statement_id, status: "finished" };
+    }
     if (this.cancelResult !== undefined) return { ...this.cancelResult };
     const observation = ++this.nextObservation;
     try {
@@ -265,22 +289,6 @@ function attachStatementId(
     cause.withContext("statement_id", canonicalStatementId(statementId));
   }
   return cause;
-}
-
-const UUID_PATTERN =
-  /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
-
-function canonicalStatementId(value: string): string {
-  let normalized = value;
-  if (normalized.toLowerCase().startsWith("urn:uuid:")) {
-    normalized = normalized.slice("urn:uuid:".length);
-  }
-  if (normalized.startsWith("{") && normalized.endsWith("}")) {
-    normalized = normalized.slice(1, -1);
-  }
-  if (!UUID_PATTERN.test(normalized)) return value;
-  const hex = normalized.replaceAll("-", "").toLowerCase();
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 function durationLimit(seconds: number): number {

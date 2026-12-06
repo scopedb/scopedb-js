@@ -24,11 +24,15 @@ import type {
   AppendRowError,
   AppendRowsErrorPayload,
   AppendRowsResult,
+  ChunkedStatementSnapshot,
+  ResultSetMetadata,
   StatementCancelResult,
   StatementErrorDetails,
   StatementRequest,
   StatementResultSet,
   StatementSnapshot,
+  StatementSnapshotFinished,
+  StatementSubmission,
 } from "./protocol.js";
 import {
   Catalog,
@@ -37,7 +41,7 @@ import {
   validateCatalogResponse,
 } from "./catalog.js";
 import type { ResultSet } from "./result.js";
-import { isDataType } from "./protocol.js";
+import { canonicalStatementId, isDataType } from "./protocol.js";
 import { Statement, StatementHandle } from "./statement.js";
 import type { WaitOptions } from "./statement.js";
 import {
@@ -338,18 +342,17 @@ export class Client {
   async submitStatement(
     request: StatementRequest,
     options: RequestOptions = {},
-  ): Promise<StatementSnapshot> {
+  ): Promise<StatementSubmission> {
     const url = this.resourceUrl(["statements"]);
     try {
-      return expectResponse(
-        await this.requestJson(url, {
-          method: "POST",
-          body: JSON.stringify(request),
-          signal: options.signal,
-        }),
-        isStatementSnapshot,
-        "statement response",
-      );
+      const raw = await this.requestJson(url, {
+        method: "POST",
+        body: JSON.stringify(request),
+        signal: options.signal,
+      });
+      if (isChunkedStatementSnapshot(raw)) return { kind: "chunked", manifest: raw };
+      const snapshot = expectResponse(raw, isStatementSnapshot, "statement response");
+      return { kind: "snapshot", snapshot };
     } catch (cause) {
       if (options.signal?.aborted || !(cause instanceof ScopeDBError)) throw cause;
       const status = cause.httpStatus;
@@ -382,14 +385,40 @@ export class Client {
     options: RequestOptions = {},
   ): Promise<StatementSnapshot> {
     const url = this.resourceUrl(["statements", statementId]);
-    return expectResponse(
-      await this.requestJson(url, {
-        method: "GET",
-        signal: options.signal,
-      }),
-      isStatementSnapshot,
-      "statement response",
-    );
+    const raw = await this.requestJson(url, { method: "GET", signal: options.signal });
+    if (isChunkedStatementSnapshot(raw)) {
+      if (canonicalStatementId(raw.statement_id) !== canonicalStatementId(statementId)) {
+        throw new ScopeDBError("Unexpected", "statement response ID does not match the handle");
+      }
+      return this.hydrateChunkedStatement(statementId, raw, options);
+    }
+    const snapshot = expectResponse(raw, isStatementSnapshot, "statement response");
+    if (canonicalStatementId(snapshot.statement_id) !== canonicalStatementId(statementId)) {
+      throw new ScopeDBError("Unexpected", "statement response ID does not match the handle");
+    }
+    return snapshot;
+  }
+
+  /** @internal */
+  async hydrateChunkedStatement(
+    statementId: string,
+    manifest: ChunkedStatementSnapshot,
+    options: RequestOptions = {},
+  ): Promise<StatementSnapshotFinished> {
+    return withCallerAbort(async () => {
+      const { metadata, chunks } = manifest.result_set;
+      const rows: StatementResultSet["rows"] = [];
+      for (const [index, chunk] of chunks.entries()) {
+        options.signal?.throwIfAborted();
+        const url = this.resourceUrl(["statements", statementId, "chunks", String(index)]);
+        const rawChunk = await this.requestJson(url, { method: "GET", signal: options.signal });
+        if (!isStatementChunkPayload(rawChunk, chunk.num_rows, metadata.fields.length)) {
+          throw new ScopeDBError("Unexpected", "statement chunk response has an invalid body");
+        }
+        for (const row of rawChunk.rows) rows.push(row);
+      }
+      return { ...manifest, result_set: { metadata, format: "json" as const, rows } };
+    }, options.signal);
   }
 
   /** @internal Transport used by StatementHandle.cancel(). */
@@ -880,16 +909,14 @@ function expectResponse<T>(
   return value;
 }
 
-function isStatementSnapshot(value: unknown): value is StatementSnapshot {
-  if (
-    !isRecord(value) ||
-    typeof value["statement_id"] !== "string" || value["statement_id"].length === 0 ||
-    typeof value["created_at"] !== "string" ||
-    !isStatementProgress(value["progress"])
-  ) {
-    return false;
-  }
+function isStatementEnvelope(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) &&
+    typeof value["statement_id"] === "string" && value["statement_id"].length > 0 &&
+    typeof value["created_at"] === "string" && isStatementProgress(value["progress"]);
+}
 
+function isStatementSnapshot(value: unknown): value is StatementSnapshot {
+  if (!isStatementEnvelope(value)) return false;
   switch (value["status"]) {
     case "pending":
     case "running":
@@ -934,24 +961,47 @@ function isStatementProgress(value: unknown): boolean {
 }
 
 function isStatementResultSet(value: unknown): value is StatementResultSet {
+  return isRecord(value) &&
+    (value["delivery"] === undefined || value["delivery"] === "inline") &&
+    value["format"] === "json" && isResultSetMetadata(value["metadata"]) &&
+    isStatementChunkPayload(value, value["metadata"].num_rows, value["metadata"].fields.length);
+}
+
+function isResultSetMetadata(value: unknown): value is ResultSetMetadata {
+  return isRecord(value) && isNonnegativeSafeInteger(value["num_rows"]) &&
+    Array.isArray(value["fields"]) && value["fields"].every(isFieldSchemaPayload);
+}
+
+function isNonnegativeSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isChunkedStatementSnapshot(value: unknown): value is ChunkedStatementSnapshot {
+  if (!isStatementEnvelope(value) || value["status"] !== "finished") return false;
+  const result = value["result_set"];
   if (
-    !isRecord(value) ||
-    value["format"] !== "json" ||
-    !isRecord(value["metadata"]) ||
-    !Array.isArray(value["metadata"]["fields"]) ||
-    !value["metadata"]["fields"].every(isFieldSchemaPayload) ||
-    !Number.isSafeInteger(value["metadata"]["num_rows"]) ||
-    (value["metadata"]["num_rows"] as number) < 0 ||
-    !Array.isArray(value["rows"])
-  ) {
-    return false;
+    !isRecord(result) || result["delivery"] !== "chunked" || result["format"] !== "json" ||
+    result["rows"] !== undefined || !isResultSetMetadata(result["metadata"]) ||
+    !Array.isArray(result["chunks"])
+  ) return false;
+  let total = 0;
+  for (const chunk of result["chunks"]) {
+    if (!isRecord(chunk) || !isNonnegativeSafeInteger(chunk["num_rows"]) ||
+      !isNonnegativeSafeInteger(chunk["uncompressed_bytes"])) return false;
+    total += chunk["num_rows"];
   }
-  const fields = value["metadata"]["fields"];
-  const rows = value["rows"];
-  return rows.length === value["metadata"]["num_rows"] &&
-    rows.every((row) =>
+  return total === result["metadata"].num_rows;
+}
+
+function isStatementChunkPayload(
+  value: unknown,
+  expectedRows: number,
+  expectedWidth: number,
+): value is Pick<StatementResultSet, "rows"> {
+  return isRecord(value) && Array.isArray(value["rows"]) &&
+    value["rows"].length === expectedRows && value["rows"].every((row) =>
       Array.isArray(row) &&
-      row.length === fields.length &&
+      row.length === expectedWidth &&
       row.every((cell) => cell === null || typeof cell === "string")
     );
 }

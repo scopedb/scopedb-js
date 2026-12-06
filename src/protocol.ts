@@ -96,6 +96,31 @@ export interface StatementSnapshotFinished extends StatementSnapshotBase {
   result_set: StatementResultSet;
 }
 
+/** @internal */
+export interface StatementChunkMetadata {
+  num_rows: number;
+  uncompressed_bytes: number;
+}
+
+/** @internal */
+export interface ChunkedStatementResultSet {
+  metadata: ResultSetMetadata;
+  delivery: "chunked";
+  format: ResultFormat;
+  chunks: StatementChunkMetadata[];
+}
+
+/** @internal */
+export interface ChunkedStatementSnapshot extends StatementSnapshotBase {
+  status: "finished";
+  result_set: ChunkedStatementResultSet;
+}
+
+/** @internal */
+export type StatementSubmission =
+  | { kind: "snapshot"; snapshot: StatementSnapshot }
+  | { kind: "chunked"; manifest: ChunkedStatementSnapshot };
+
 export interface StatementErrorDetails {
   /** Stable machine-readable failure code. Unknown codes are preserved. */
   code: string;
@@ -175,4 +200,21 @@ const DATA_TYPES = new Set<DataType>([
 
 export function isDataType(value: unknown): value is DataType {
   return typeof value === "string" && DATA_TYPES.has(value as DataType);
+}
+
+const UUID_PATTERN =
+  /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+/** @internal */
+export function canonicalStatementId(value: string): string {
+  let normalized = value;
+  if (normalized.toLowerCase().startsWith("urn:uuid:")) {
+    normalized = normalized.slice("urn:uuid:".length);
+  }
+  if (normalized.startsWith("{") && normalized.endsWith("}")) {
+    normalized = normalized.slice(1, -1);
+  }
+  if (!UUID_PATTERN.test(normalized)) return value;
+  const hex = normalized.replaceAll("-", "").toLowerCase();
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }

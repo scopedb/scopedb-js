@@ -95,6 +95,7 @@ const result = await handle.wait();
 ```
 
 - `withMaxElapsedSeconds(seconds)` sets the server's `timeout_seconds` deadline, covering queueing, preparation, and execution.
+- `submit()` is strictly admission-only: if ScopeDB finishes immediately with a chunked result set, `handle.snapshot()` remains `undefined` (and `handle.cancel()` returns `{ statement_id, status: "finished" }` without a network request) until `refresh()` or `wait()` fetches the result chunks sequentially.
 - `refresh()` returns the cached snapshot without making a network request once the handle reaches a terminal state (`finished`, `failed`, or `cancelled`), and `cancel()` caches its `StatementCancelResult` without repeating the request once cancelled or terminal.
 - Passing an `AbortSignal` to `wait()`, `query()`, or `execute()` stops local waiting without cancelling the server statement; call `handle.cancel()` to request server-side cancellation.
 - `cancel()` returns `{ statement_id, status }` where `status` is `"cancelled"`, `"finished"`, or `"failed"`. When `status` is `"finished"` or `"failed"`, call `wait()` or `refresh()` to retrieve the full `ResultSet` or `StatementErrorDetails`; a cancellation request is not confirmation that a write was rolled back.

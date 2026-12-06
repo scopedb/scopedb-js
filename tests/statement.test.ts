@@ -32,6 +32,175 @@ import {
 
 const noDelay = { initialDelayMs: 0, maxDelayMs: 0 };
 
+describe("Statement result delivery", () => {
+  const inline = {
+    metadata: { fields: [{ name: "value", data_type: "string" as const }], num_rows: 3 },
+    format: "json" as const,
+    rows: [["one"], [null], ["three"]],
+  };
+  const finished = finishedStatus(inline);
+  const manifest = {
+    ...finished,
+    result_set: {
+      metadata: inline.metadata,
+      format: "json",
+      delivery: "chunked",
+      chunks: [{ num_rows: 2, uncompressed_bytes: 16 }, { num_rows: 1, uncompressed_bytes: 11 }],
+    },
+  };
+  const chunk0 = { rows: inline.rows.slice(0, 2) };
+  const chunk1 = { rows: inline.rows.slice(2) };
+  const endpoint = "https://example.com";
+  const statements = "/v1/statements";
+  const path = statements + "/stmt-1";
+
+  for (const delivery of [undefined, "inline"]) {
+    it(`accepts ${delivery ?? "omitted"} delivery on submit and refresh`, async () => {
+      const snapshot = { ...finished, result_set: { ...inline, delivery } };
+      const { fn } = makeFetchStub([jsonResponse(200, snapshot), jsonResponse(200, snapshot)]);
+      const client = new Client(endpoint, { fetch: fn });
+      const submitted = await client.statement("SELECT value").submit();
+      for (const observation of [submitted.snapshot(), await client.statementHandle("stmt-1").refresh()]) {
+        assert.ok(observation?.status === "finished");
+        assert.deepEqual(observation.result_set.rows, inline.rows);
+      }
+    });
+  }
+
+  for (const immediate of [true, false]) {
+    it(`fetches chunks in order after a ${immediate ? "submission" : "poll"} manifest`, async () => {
+      const responses = immediate ? [] : [jsonResponse(202, runningStatus())];
+      const { fn, calls } = makeFetchStub([
+        ...responses, jsonResponse(200, manifest), jsonResponse(200, chunk0), jsonResponse(200, chunk1),
+      ]);
+      const handle = await new Client(endpoint, { fetch: fn }).statement("SELECT value").submit();
+      if (immediate) {
+        assert.equal(handle.snapshot(), undefined);
+        assert.deepEqual(await handle.cancel(), { statement_id: "stmt-1", status: "finished" });
+        assert.equal(calls.length, 1);
+      }
+      assert.deepEqual((await handle.wait(noDelay)).toObjects(), [
+        { value: "one" }, { value: null }, { value: "three" },
+      ]);
+      assert.deepEqual(handle.snapshot(), finished);
+      assert.deepEqual(await handle.refresh(), finished);
+      await handle.wait();
+      assert.deepEqual(calls.map(({ url, init }) => [init?.method, new URL(url).pathname]), [
+        ["POST", statements], ...(immediate ? [] : [["GET", path]]),
+        ["GET", path + "/chunks/0"], ["GET", path + "/chunks/1"],
+      ]);
+    });
+  }
+
+  it("rejects a mismatched poll manifest before requesting any chunks", async () => {
+    const { fn, calls } = makeFetchStub([jsonResponse(200, { ...manifest, statement_id: "another-statement" })]);
+    const handle = new Client(endpoint, { fetch: fn }).statementHandle("stmt-1");
+    await assert.rejects(handle.refresh(), (error) => {
+      assert.ok(error instanceof ScopeDBError);
+      assert.equal(error.kind, "Unexpected");
+      assert.equal(error.message, "statement response ID does not match the handle");
+      assert.equal(error.statementId, "stmt-1");
+      return true;
+    });
+    assert.deepEqual(calls.map(({ url, init }) => [init?.method, new URL(url).pathname]), [["GET", path]]);
+  });
+
+  it("finishes an empty chunked poll without requesting a chunk", async () => {
+    const empty = emptyResultSet();
+    const { fn, calls } = makeFetchStub([jsonResponse(200, {
+      ...manifest, result_set: { ...manifest.result_set, metadata: empty.metadata, chunks: [] },
+    })]);
+    const handle = new Client(endpoint, { fetch: fn }).statementHandle("stmt-1");
+    assert.deepEqual(await handle.refresh(), finishedStatus(empty));
+    assert.equal(calls.length, 1);
+  });
+
+  for (const status of [503, 404]) {
+    it(`restarts chunk fetching after HTTP ${status}`, async () => {
+      const { fn, calls } = makeFetchStub([
+        jsonResponse(200, manifest), jsonResponse(200, chunk0), jsonResponse(status, { message: "unavailable" }),
+        jsonResponse(200, chunk0), jsonResponse(200, chunk1),
+      ]);
+      const handle = await new Client(endpoint, { fetch: fn }).statement("SELECT value").submit();
+      await assert.rejects(handle.wait(), { httpStatus: status, statementId: "stmt-1" });
+      assert.equal(handle.snapshot(), undefined);
+      assert.deepEqual(await handle.refresh(), finished);
+      assert.deepEqual(calls.slice(1).map(({ url }) => new URL(url).pathname),
+        [0, 1, 0, 1].map((i) => path + "/chunks/" + i));
+    });
+  }
+
+  it("marks a temporary chunk error persistent after execute admits the statement", async () => {
+    const { fn } = makeFetchStub([jsonResponse(200, manifest), jsonResponse(503, { message: "unavailable" })]);
+    const statement = new Client(endpoint, { fetch: fn }).statement("SELECT value");
+    await assert.rejects(statement.execute(), (error) => {
+      assert.ok(error instanceof ScopeDBError);
+      assert.equal(error.httpStatus, 503);
+      assert.equal(error.statementId, "stmt-1");
+      assert.ok(error.isPersistent());
+      return true;
+    });
+  });
+
+  it("preserves the caller's abort reason during chunk fetching and allows a fresh read", async () => {
+    const controller = new AbortController();
+    const reason = new ScopeDBError("Unexpected", "caller stopped").setTemporary();
+    const started = new Deferred<void>();
+    const { fn } = makeFetchStub([jsonResponse(200, manifest), jsonResponse(200, chunk0), jsonResponse(200, chunk1)]);
+    const client = new Client(endpoint, {
+      fetch: (url, init) => {
+        if (init?.signal === controller.signal) {
+          started.resolve();
+          return new Promise<Response>(() => {});
+        }
+        return fn(url, init);
+      },
+    });
+    const handle = await client.statement("SELECT value").submit();
+    const reading = handle.wait({ signal: controller.signal });
+    await started.promise;
+    controller.abort(reason);
+    await assert.rejects(reading, (error) => error === reason);
+    assert.equal(reason.statementId, undefined);
+    assert.equal(reason.retryable, true);
+    assert.deepEqual(await handle.refresh(), finished);
+  });
+
+  for (const [name, result_set] of [
+    ["unknown delivery", { ...inline, delivery: "unknown" }],
+    ["rows with chunked delivery", { ...manifest.result_set, rows: inline.rows }],
+    ["incorrect chunk total", { ...manifest.result_set, chunks: [] }],
+    ["negative chunk size", { ...manifest.result_set, chunks: [{ num_rows: 3, uncompressed_bytes: -1 }] }],
+    ["fractional row counts", { ...manifest.result_set, chunks: [
+      { num_rows: 1.5, uncompressed_bytes: 8 }, { num_rows: 1.5, uncompressed_bytes: 8 },
+    ] }],
+  ] as const) {
+    it(`rejects a manifest with ${name}`, async () => {
+      const { fn, calls } = makeFetchStub([jsonResponse(200, { ...manifest, result_set })]);
+      const client = new Client(endpoint, { fetch: fn });
+      await assert.rejects(client.statement("SELECT value").submit(), {
+        kind: "Unexpected", message: "statement response has an invalid body",
+      });
+      assert.equal(calls.length, 1);
+    });
+  }
+
+  for (const [name, rows] of [
+    ["row count", [["one"]]], ["row width", [["one"], []]], ["cell type", [["one"], [2]]],
+  ] as const) {
+    it(`rejects an invalid chunk ${name} and retains the manifest`, async () => {
+      const { fn } = makeFetchStub([
+        jsonResponse(200, manifest), jsonResponse(200, { rows }), jsonResponse(200, chunk0), jsonResponse(200, chunk1),
+      ]);
+      const handle = await new Client(endpoint, { fetch: fn }).statement("SELECT value").submit();
+      await assert.rejects(handle.refresh(), {
+        kind: "Unexpected", message: "statement chunk response has an invalid body", statementId: "stmt-1",
+      });
+      assert.deepEqual(await handle.refresh(), finished);
+    });
+  }
+});
+
 describe("Statement.submit", () => {
   it("sends POST /v1/statements with gzip compression and optional fields", async () => {
     const status = pendingStatus("server-id");
