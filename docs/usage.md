@@ -8,6 +8,7 @@ Follow the [quickstart](../README.md#run-a-query) for your first query. This gui
 - [Read query results](#read-query-results): JavaScript values, precision, and JSON output.
 - [Track or cancel a query](#track-or-cancel-a-query): execution limits and recovery without resubmission.
 - [Append rows](#append-rows): choose a write path, settle writes, and handle partial delivery.
+- [Read table statistics](#read-table-statistics) for row counts and storage sizes.
 - [Read or change table schemas](#read-or-change-table-schemas): inspect, preview, and apply definitions.
 - [Timeouts and HTTP options](#timeouts-and-http-options) and [Errors](#errors): bound work and choose a recovery action.
 
@@ -253,6 +254,14 @@ console.log(result.num_rows_inserted);
 Prefer a stream when you want the SDK to manage retries. For pre-encoded NDJSON, the [direct Append retry template](../examples/templates/retry-append.ts) provides a bounded, cancellable loop. It retries only confirmed temporary failures, respects the server's retry refusal and retry delay, and does not replay timeouts or cancellations.
 
 An `AppendRowsError` with `outcome: "failed"` confirms that the failed request committed no rows. `outcome: "ambiguous"` means it may have committed. Reconcile with your durable source or downstream state before replaying an ambiguous request. Enabling `.retryAmbiguous(true)` is appropriate only when duplicates are acceptable or the application can deduplicate them.
+
+## Read table statistics
+
+`table.stats()` returns a `TableStats` object. Each counter is a non-negative safe integer. A counter reported as `null` by older servers is returned as zero.
+
+```ts
+const { num_rows, compressed_bytes, uncompressed_bytes } = await table.stats();
+```
 
 ## Read or change table schemas
 

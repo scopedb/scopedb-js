@@ -71,6 +71,11 @@ export interface CatalogTable {
   retention_days?: number | null;
   storage?: Record<string, unknown>;
 }
+export interface TableStats {
+  num_rows: number;
+  compressed_bytes: number;
+  uncompressed_bytes: number;
+}
 export interface CatalogView {
   [extension: string]: unknown;
   name: string;
@@ -200,6 +205,27 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null) return false;
   const prototype = Object.getPrototypeOf(value);
   return prototype === null || prototype === Object.prototype;
+}
+
+/** @internal */
+export function decodeTableStats(value: unknown, response: Response): TableStats {
+  if (response.status !== 200 || !isPlainObject(value)) {
+    throw new Error("invalid table stats response");
+  }
+  const count = (field: keyof TableStats): number => {
+    if (!Object.hasOwn(value, field)) throw new Error(`missing table stats.${field}`);
+    const counter = value[field];
+    if (counter === null) return 0;
+    if (typeof counter !== "number" || !Number.isSafeInteger(counter) || counter < 0) {
+      throw new Error(`invalid table stats.${field}`);
+    }
+    return counter;
+  };
+  return {
+    num_rows: count("num_rows"),
+    compressed_bytes: count("compressed_bytes"),
+    uncompressed_bytes: count("uncompressed_bytes"),
+  };
 }
 
 function isDefaultAnalyzer(value: unknown): boolean {
