@@ -14,14 +14,14 @@
  * limitations under the License.
  */
 
-import type { Client, WriteOptions } from "./client.js";
+import type { Client, RequestOptions, WriteOptions } from "./client.js";
 import {
   type AppendFailurePolicy,
   AppendStreamBuilder,
   type AppendStreamOptions,
 } from "./append-stream.js";
 import type { AppendRowsResult } from "./protocol.js";
-import type { CatalogResource, CatalogTable } from "./catalog.js";
+import type { CatalogResource, CatalogTable, TableStats } from "./catalog.js";
 
 export interface TableOptions {
   database?: string;
@@ -53,6 +53,10 @@ export class Table {
   identifier(): string {
     return [this.databaseName, this.schemaName, this.tableName]
       .map(quoteIdent).join(".");
+  }
+
+  async stats(options: RequestOptions = {}): Promise<TableStats> {
+    return this.client.tableStats(this.databaseName, this.schemaName, this.tableName, options);
   }
 
   /** Appends at most 8 MiB of uncompressed newline-delimited JSON. */

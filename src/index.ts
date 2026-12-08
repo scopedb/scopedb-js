@@ -80,4 +80,5 @@ export type {
   CatalogSnapshot,
   CatalogTable,
   CatalogView,
+  TableStats,
 } from "./catalog.js";

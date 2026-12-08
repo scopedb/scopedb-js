@@ -4,6 +4,10 @@ All significant changes to the ScopeDB JavaScript SDK are documented in this fil
 
 ## Unreleased
 
+### New Features
+
+* Add `Table.stats()` to read a table’s row count and compressed and uncompressed sizes in bytes.
+
 ### Improvements
 
 * Include the SDK version in the `X-ScopeDB-Client` header on every request as `scopedb-js/<version>`.
