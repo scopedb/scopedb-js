@@ -4,6 +4,10 @@ All significant changes to the ScopeDB JavaScript SDK are documented in this fil
 
 ## Unreleased
 
+### Improvements
+
+* Include the SDK version in the `X-ScopeDB-Client` header on every request as `scopedb-js/<version>`.
+
 ## v0.5.0 (2026-12-05)
 
 ### Breaking Changes

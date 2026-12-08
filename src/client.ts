@@ -46,6 +46,7 @@ import {
   writeTimeoutConfig,
 } from "./stream-internals.js";
 import { Table, type TableOptions } from "./table.js";
+import { SDK_VERSION } from "./version.js";
 
 export interface RequestOptions {
   signal?: AbortSignal;
@@ -587,12 +588,12 @@ export class Client {
   ): { url: URL; init: RequestInit } {
     const headers = new Headers(this.defaultHeaders);
     headers.set("Accept", "application/json");
-    headers.set("X-ScopeDB-Client", "scopedb-js");
     if (init.body !== undefined) {
       headers.set("Content-Type", "application/json");
     }
     const providedHeaders = new Headers(init.headers);
     providedHeaders.forEach((value, key) => headers.set(key, value));
+    headers.set("X-ScopeDB-Client", `scopedb-js/${SDK_VERSION}`);
 
     const url = path instanceof URL ? path : this.makeUrl(path);
 

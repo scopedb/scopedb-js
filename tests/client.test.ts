@@ -15,15 +15,46 @@
  */
 
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { describe, it } from "node:test";
 import { Client, ScopeDBError } from "../src/index.js";
+import { SDK_VERSION } from "../src/version.js";
 import {
   jsonResponse,
   makeFetchStub,
+  pendingStatus,
   textResponse,
 } from "./helpers.js";
 
 describe("Client configuration and transport", () => {
+  it("keeps the SDK version in sync with the package version", () => {
+    const manifest = createRequire(import.meta.url)("scopedb/package.json");
+    assert.equal(SDK_VERSION, manifest.version);
+  });
+
+  it("sends the SDK version on statement, append, and catalog requests even with a caller-supplied client header", async () => {
+    for (const value of [undefined, "custom-client", ""]) {
+      const { fn, calls } = makeFetchStub([
+        jsonResponse(202, pendingStatus()),
+        jsonResponse(200, { num_rows_inserted: 1 }),
+        jsonResponse(200, { databases: [] }, { ETag: '"v1"' }),
+      ]);
+      const client = new Client("http://localhost:8080", {
+        fetch: fn,
+        headers: value === undefined ? undefined : { "x-scopedb-client": value },
+      });
+
+      await client.statement("SELECT 1").submit();
+      await client.table("events").append('{"id":1}');
+      await client.catalog().get();
+
+      assert.equal(calls.length, 3);
+      for (const { init } of calls) {
+        assert.equal(new Headers(init?.headers).get("X-ScopeDB-Client"), `scopedb-js/${SDK_VERSION}`);
+      }
+    }
+  });
+
   it("rejects invalid endpoints and empty API keys", () => {
     for (const invalid of ["", "not-a-url", "http://"]) {
       assert.throws(
