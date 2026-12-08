@@ -20,6 +20,7 @@ import {
   ScopeDBError,
   writeErrorDetailsFromCause,
 } from "./errors.js";
+import { CLIENT_VERSION } from "./version.js";
 import type {
   AppendRowError,
   AppendRowsErrorPayload,
@@ -587,7 +588,7 @@ export class Client {
   ): { url: URL; init: RequestInit } {
     const headers = new Headers(this.defaultHeaders);
     headers.set("Accept", "application/json");
-    headers.set("X-ScopeDB-Client", "scopedb-js");
+    headers.set("X-ScopeDB-Client", `scopedb-js/${CLIENT_VERSION}`);
     if (init.body !== undefined) {
       headers.set("Content-Type", "application/json");
     }

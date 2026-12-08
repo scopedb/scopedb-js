@@ -17,6 +17,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Client, ScopeDBError } from "../src/index.js";
+import { CLIENT_VERSION } from "../src/version.js";
 import {
   jsonResponse,
   makeFetchStub,
@@ -52,6 +53,19 @@ describe("Client configuration and transport", () => {
     const headers = new Headers(init.headers);
     assert.equal(headers.get("Authorization"), "Bearer api-key");
     assert.equal(init.cache, "no-store");
+  });
+
+  it("reports the SDK name and version in the X-ScopeDB-Client header", async () => {
+    const { fn, calls } = makeFetchStub([
+      jsonResponse(200, { databases: [] }, { ETag: '"v1"' }),
+    ]);
+    const client = new Client("http://localhost:8080", { fetch: fn });
+
+    await client.catalog().get();
+
+    const init = calls[0]!.init as RequestInit;
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get("X-ScopeDB-Client"), `scopedb-js/${CLIENT_VERSION}`);
   });
 
   it("invokes custom fetch without binding the Client instance as receiver", async () => {

@@ -50,11 +50,12 @@
   "scripts": {
     "build": "pnpm run clean:dist && tsc -p tsconfig.json",
     "build:examples": "pnpm run build && pnpm run clean:examples && tsc -p tsconfig.examples.json",
-    "check": "pnpm run build && pnpm run check:examples:built && pnpm run check:types && pnpm run lint:package",
+    "check": "pnpm run check:version && pnpm run build && pnpm run check:examples:built && pnpm run check:types && pnpm run lint:package",
     "ci": "pnpm test && pnpm run check",
     "check:examples": "pnpm run build && pnpm run check:examples:built",
     "check:examples:built": "tsc -p tsconfig.examples.json --noEmit && pnpm run check:package",
     "check:package": "node scripts/smoke-runtime.mjs",
+    "check:version": "node scripts/check-version.mjs",
     "check:types": "tsc -p tests/consumers/types/tsconfig.node.json && tsc -p tests/consumers/types/tsconfig.web.json",
     "lint:package": "publint --strict",
     "smoke:runtime": "pnpm run build && node scripts/smoke-runtime.mjs",
