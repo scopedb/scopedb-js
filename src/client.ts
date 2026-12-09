@@ -233,11 +233,13 @@ export class Client {
             if (writing) {
               const rejected = valid && response.status >= 400 && response.status < 500 &&
                 response.status !== 408 && failure.code !== undefined;
+              const retryableWrite = rejected && response.status === 429 &&
+                failure.serverRetryable !== false;
               failure = new ScopeDBError("CatalogFailed", failure.message, {
                 ...failure,
                 cause: failure,
                 catalogOutcome: rejected ? "rejected" : "unknown",
-                status: rejected ? "permanent" : "persistent",
+                status: retryableWrite ? "temporary" : rejected ? "permanent" : "persistent",
               });
               for (const [key, value] of error.context()) failure.withContext(key, value);
             }
@@ -361,13 +363,29 @@ export class Client {
   ): Promise<StatementSubmission> {
     const url = this.resourceUrl(["statements"]);
     try {
-      const raw = await this.requestJson(url, {
+      const { value: raw, status } = await this.requestJsonWithStatus<unknown>(url, {
         method: "POST",
         body: JSON.stringify(request),
         signal: options.signal,
       });
-      if (isChunkedStatementSnapshot(raw)) return { kind: "chunked", manifest: raw };
+      if (isChunkedStatementSnapshot(raw)) {
+        if (status !== 200) {
+          throw new ScopeDBError("Unexpected", `statement submission returned HTTP ${status} for finished statement`, {
+            httpStatus: status,
+          });
+        }
+        return { kind: "chunked", manifest: raw };
+      }
       const snapshot = expectResponse(raw, isStatementSnapshot, "statement response");
+      const active = snapshot.status === "pending" || snapshot.status === "running";
+      const expectedStatus = active ? 202 : 200;
+      if (status !== expectedStatus) {
+        throw new ScopeDBError(
+          "Unexpected",
+          `statement submission returned HTTP ${status} for ${snapshot.status} statement`,
+          { httpStatus: status },
+        );
+      }
       return { kind: "snapshot", snapshot };
     } catch (cause) {
       if (options.signal?.aborted || !(cause instanceof ScopeDBError)) throw cause;
@@ -663,7 +681,15 @@ export class Client {
 
     const url = path instanceof URL ? path : this.makeUrl(path);
 
-    return { url, init: { ...init, cache: init.cache ?? "no-store", headers } };
+    return {
+      url,
+      init: {
+        ...init,
+        cache: init.cache ?? "no-store",
+        redirect: init.redirect ?? "manual",
+        headers,
+      },
+    };
   }
 
   private async sendRequest(url: URL, init: RequestInit): Promise<Response> {

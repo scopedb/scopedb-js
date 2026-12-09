@@ -290,7 +290,7 @@ describe("Statement.submit", () => {
   it("accepts equivalent UUID spellings for statement handles", async () => {
     const canonical = "01890a5d-4ac8-7c3f-b8a2-2f50f2dca7c4";
     for (const supplied of [canonical.toUpperCase(), canonical.replaceAll("-", ""), `{${canonical}}`]) {
-      const { fn, calls } = makeFetchStub([jsonResponse(200, runningStatus(canonical))]);
+      const { fn, calls } = makeFetchStub([jsonResponse(202, runningStatus(canonical))]);
       const client = new Client("https://example.com", { fetch: fn });
       const handle = client.statementHandle(supplied);
       assert.equal(handle.statementId, canonical);
@@ -735,7 +735,7 @@ describe("Statement recovery and cancellation signals", () => {
       const client = new Client("https://example.com", {
         fetch: async (url, init) => {
           methods.push(init?.method);
-          if (methods.length === 1) return jsonResponse(200, runningStatus());
+          if (methods.length === 1) return jsonResponse(202, runningStatus());
           assert.ok(String(url).endsWith("/statements/stmt-1"));
           if (methods.length === 2) {
             if (failure === "transport") throw cause;
@@ -787,7 +787,7 @@ describe("Statement recovery and cancellation signals", () => {
     it(`retains a handle's identity and temporary classification after ${method} fails`, async () => {
       const snapshot = runningStatus();
       const { fn, calls } = makeFetchStub([
-        jsonResponse(200, snapshot),
+        jsonResponse(202, snapshot),
         jsonResponse(503, { error: { code: "service_unavailable", message: "try again" } }),
         jsonResponse(200, finishedStatus(emptyResultSet())),
       ]);
@@ -833,7 +833,7 @@ describe("Statement recovery and cancellation signals", () => {
       const client = new Client("https://example.com", {
         fetch: async (_url, init) => {
           if (operation === "query" && init?.method === "POST") {
-            return jsonResponse(200, runningStatus());
+            return jsonResponse(202, runningStatus());
           }
           started.resolve();
           return new Promise<Response>(() => {});
@@ -884,6 +884,66 @@ describe("Statement recovery and cancellation signals", () => {
       await assert.rejects(waiting, (error: unknown) => error === reason);
     });
   }
+
+  it("parses statementTimeout, diagnosticAnnotations, and rejects mismatched submit HTTP status", async () => {
+    const { fn } = makeFetchStub([
+      jsonResponse(
+        200,
+        failedStatus("estimated", "stmt-1", {
+          code: "statement_timeout",
+          message: "estimated",
+          details: { timeout_seconds: 30, estimated_seconds: 120.5, cause: "estimated" },
+        }),
+      ),
+      jsonResponse(
+        200,
+        failedStatus("queued", "stmt-1", {
+          code: "statement_timeout",
+          message: "queued",
+          details: { timeout_seconds: 10, cause: "queued" },
+        }),
+      ),
+      jsonResponse(
+        200,
+        failedStatus("bad", "stmt-1", {
+          code: "bad_request",
+          message: "bad",
+          details: { annotations: [{ start: 7, end: 11, message: "unknown" }] },
+        }),
+      ),
+      jsonResponse(200, pendingStatus("stmt-bad-status")),
+    ]);
+    const client = new Client("https://example.com", { fetch: fn });
+    await assert.rejects(client.query("SELECT 1"), (err: unknown) => {
+      assert.ok(err instanceof ScopeDBError);
+      assert.deepEqual(err.statementTimeout(), {
+        timeoutMs: 30_000,
+        estimatedMs: 120_500,
+        cause: "estimated",
+      });
+      return true;
+    });
+    await assert.rejects(client.query("SELECT 1"), (err: unknown) => {
+      assert.ok(err instanceof ScopeDBError);
+      assert.deepEqual(err.statementTimeout(), {
+        timeoutMs: 10_000,
+        cause: "queued",
+      });
+      return true;
+    });
+    await assert.rejects(client.query("SELECT oops"), (err: unknown) => {
+      assert.ok(err instanceof ScopeDBError);
+      assert.deepEqual(err.diagnosticAnnotations(), [
+        { start: 7, end: 11, message: "unknown" },
+      ]);
+      return true;
+    });
+    await assert.rejects(client.statement("SELECT 1").submit(), (err: unknown) => {
+      assert.ok(err instanceof ScopeDBError);
+      assert.match(err.message, /HTTP 200 for pending/);
+      return true;
+    });
+  });
 });
 
 function runningWithProgress(nanos: number, rows: number) {

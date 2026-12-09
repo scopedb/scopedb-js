@@ -42,6 +42,23 @@ export interface WriteErrorDetails {
   readonly outcome: AppendOutcome;
 }
 
+/** Reason a statement terminated with `statement_timeout`. */
+export type StatementTimeoutCause = "queued" | "running" | "estimated" | "unknown";
+
+/** Parsed timeout diagnostics from a terminal `statement_timeout` failure. */
+export interface StatementTimeoutDetails {
+  readonly timeoutMs: number;
+  readonly estimatedMs?: number;
+  readonly cause: StatementTimeoutCause;
+}
+
+/** UTF-8 byte span annotation in a submitted ScopeQL statement. */
+export interface DiagnosticAnnotation {
+  readonly start: number;
+  readonly end: number;
+  readonly message: string;
+}
+
 export interface ScopeDBErrorOptions {
   catalogOutcome?: CatalogMutationOutcome;
   code?: string;
@@ -117,6 +134,92 @@ export class ScopeDBError extends Error {
   /** Known statement ID for inspection or resuming a wait; it does not prove submission succeeded. */
   get statementId(): string | undefined {
     return this.errorContext.get("statement_id");
+  }
+
+  /** Whether a caller-supplied precondition failed (HTTP 412 `precondition_failed`). */
+  get isConditionNotMatch(): boolean {
+    return this.httpStatus === 412 || this.code === "precondition_failed";
+  }
+
+  /** Whether the server reported a state conflict (HTTP 409 `conflict`). */
+  get isConflict(): boolean {
+    return this.httpStatus === 409 || this.code === "conflict";
+  }
+
+  /**
+   * Whether the underlying failure condition is transient (advisory).
+   * A transient failure on an ambiguous mutation is not automatically safe to replay;
+   * inspect {@link retryable} and {@link catalogOutcome} / `AppendRowsError.outcome`.
+   */
+  get isTransient(): boolean {
+    return (
+      this.retryable ||
+      this.httpStatus === 408 ||
+      this.httpStatus === 429 ||
+      (this.httpStatus !== undefined && this.httpStatus >= 500) ||
+      this.writeDetails !== undefined
+    );
+  }
+
+  /**
+   * Parses structured timeout diagnostics from a terminal `statement_timeout` failure.
+   * Returns `undefined` for non-timeout failures, client wait timeouts, or malformed details.
+   */
+  statementTimeout(): StatementTimeoutDetails | undefined {
+    if (
+      this.statementDetails?.code !== "statement_timeout" ||
+      typeof this.statementDetails.details !== "object" ||
+      this.statementDetails.details === null
+    ) {
+      return undefined;
+    }
+    const obj = this.statementDetails.details as Record<string, unknown>;
+    const timeoutSeconds = positiveSeconds(obj["timeout_seconds"]);
+    if (timeoutSeconds === undefined) return undefined;
+    let estimatedMs: number | undefined;
+    if (obj["estimated_seconds"] !== undefined) {
+      const estimatedSeconds = positiveSeconds(obj["estimated_seconds"]);
+      if (estimatedSeconds === undefined) return undefined;
+      estimatedMs = Math.round(estimatedSeconds * 1_000);
+    }
+    let cause: StatementTimeoutCause = "unknown";
+    if (typeof obj["cause"] === "string") {
+      if (obj["cause"] === "queued" || obj["cause"] === "running" || obj["cause"] === "estimated") {
+        cause = obj["cause"];
+      }
+    } else if (estimatedMs !== undefined) {
+      cause = "estimated";
+    }
+    return {
+      timeoutMs: Math.round(timeoutSeconds * 1_000),
+      ...(estimatedMs === undefined ? {} : { estimatedMs }),
+      cause,
+    };
+  }
+
+  /** Parses validated UTF-8 byte-span annotations from structured error details. */
+  diagnosticAnnotations(): DiagnosticAnnotation[] | undefined {
+    const rawDetails = this.details ?? this.statementDetails?.details;
+    if (typeof rawDetails !== "object" || rawDetails === null) return undefined;
+    const items = (rawDetails as Record<string, unknown>)["annotations"];
+    if (!Array.isArray(items) || items.length === 0) return undefined;
+    const annotations: DiagnosticAnnotation[] = [];
+    for (const item of items) {
+      if (typeof item !== "object" || item === null) return undefined;
+      const obj = item as Record<string, unknown>;
+      const start = obj["start"];
+      const end = obj["end"];
+      const message = obj["message"];
+      if (
+        typeof start !== "number" || !Number.isSafeInteger(start) || start < 0 ||
+        typeof end !== "number" || !Number.isSafeInteger(end) || start > end ||
+        typeof message !== "string"
+      ) {
+        return undefined;
+      }
+      annotations.push({ start, end, message });
+    }
+    return annotations;
   }
 
   /** @internal */
@@ -242,4 +345,10 @@ export function writeErrorDetailsFromCause(
     cause = cause.cause;
   }
   return undefined;
+}
+
+function positiveSeconds(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : undefined;
 }

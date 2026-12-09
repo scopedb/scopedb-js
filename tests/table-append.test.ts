@@ -529,7 +529,7 @@ describe("Write timeouts and cancellation", () => {
       writeTimeoutMs: 1,
       fetch: async (_input, init) => {
         receivedSignal = init?.signal;
-        return jsonResponse(200, pendingStatus());
+        return jsonResponse(202, pendingStatus());
       },
     });
     await stmtClient.statement("SELECT 1").submit({ signal: controller.signal });

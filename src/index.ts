@@ -38,9 +38,12 @@ export type {
 export { AppendRowsError, ScopeDBError } from "./errors.js";
 export type {
   CatalogMutationOutcome,
+  DiagnosticAnnotation,
   ErrorKind,
   ErrorStatus,
   ScopeDBErrorOptions,
+  StatementTimeoutCause,
+  StatementTimeoutDetails,
   WriteErrorDetails,
   WriteErrorReason,
 } from "./errors.js";

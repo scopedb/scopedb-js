@@ -362,6 +362,20 @@ describe("Catalog and Table.catalog()", () => {
     }
 
     // Coded catalog failures across write, read, and dry-run preview
+    const rateLimited = new Client("https://example.com", {
+      fetch: async () =>
+        Response.json(
+          { error: { code: "too_many_requests", message: "busy" } },
+          { status: 429 },
+        ),
+    }).table("events").catalog();
+    await assert.rejects(rateLimited.apply({ name: "events" }), (error: unknown) => {
+      assert.ok(error instanceof ScopeDBError);
+      assert.equal(error.catalogOutcome, "rejected");
+      assert.equal(error.retryable, true);
+      assert.equal(error.isTransient, true);
+      return true;
+    });
     for (const [status, code, outcome] of [
       [412, "precondition_failed", "rejected"],
       [408, "request_timeout", "unknown"],
