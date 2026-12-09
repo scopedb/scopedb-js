@@ -4,6 +4,8 @@ All significant changes to the ScopeDB JavaScript SDK are documented in this fil
 
 ## Unreleased
 
+## v0.6.0 (2026-12-09)
+
 ### Breaking Changes
 
 * Change `StatementHandle.cancel()` to return `Promise<StatementCancelResult>` (`{ statement_id, status }` with a terminal `cancelled`, `finished`, or `failed` status) instead of `Promise<StatementSnapshot>`, because the server returns only the terminal outcome from the cancellation request. Call `wait()` or `refresh()` after `cancel()` for the result set or failure details. See [Upgrade from 0.5 to 0.6](docs/migration-0.6.md#handle-the-new-cancel-result).
@@ -17,15 +19,15 @@ All significant changes to the ScopeDB JavaScript SDK are documented in this fil
 * Support chunked statement result sets: `refresh()` and `wait()` fetch large finished results chunk by chunk, and `snapshot()` remains `undefined` after an immediate chunked completion until then. See [Upgrade from 0.5 to 0.6](docs/migration-0.6.md#fetch-chunked-results-with-refresh-or-wait).
 * Add defensively validated optional error helpers `ScopeDBError.statementTimeout()` (`StatementTimeoutDetails`), `ScopeDBError.diagnosticAnnotations()` (`DiagnosticAnnotation`), `isConditionNotMatch`, `isConflict`, and advisory `isTransient`.
 
-### Improvements
-
-* Include the SDK version in the `X-ScopeDB-Client` header on every request as `scopedb-js/<version>`.
-* Stop sending the ignored `format=json` query parameter on statement endpoints and the legacy `X-ScopeDB-Uncompressed-Content-Length` header.
-
 ### Bug Fixes
 
 * Mark validated HTTP `429` catalog mutation errors as `retryable` (unless vetoed by `serverRetryable === false`).
 * Accept modern `401 unauthorized` and `403 forbidden` HTTP error responses instead of classifying `unauthorized` as an invalid error envelope.
+
+### Improvements
+
+* Include the SDK version in the `X-ScopeDB-Client` header on every request as `scopedb-js/<version>`.
+* Stop sending the ignored `format=json` query parameter on statement endpoints and the legacy `X-ScopeDB-Uncompressed-Content-Length` header.
 
 ## v0.5.0 (2026-12-05)
 
