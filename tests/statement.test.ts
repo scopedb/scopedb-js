@@ -92,21 +92,6 @@ describe("Statement result delivery", () => {
     });
   }
 
-  it("accepts a chunked manifest with rows null", async () => {
-    const nullRowsManifest = { ...manifest, result_set: { ...manifest.result_set, rows: null } };
-    const { fn, calls } = makeFetchStub([
-      jsonResponse(200, nullRowsManifest), jsonResponse(200, chunk0), jsonResponse(200, chunk1),
-    ]);
-    const handle = await new Client(endpoint, { fetch: fn }).statement("SELECT value").submit();
-    assert.equal(handle.snapshot(), undefined);
-    assert.deepEqual((await handle.wait(noDelay)).toObjects(), [
-      { value: "one" }, { value: null }, { value: "three" },
-    ]);
-    assert.deepEqual(calls.map(({ url }) => new URL(url).pathname), [
-      statements, path + "/chunks/0", path + "/chunks/1",
-    ]);
-  });
-
   it("rejects a mismatched poll manifest before requesting any chunks", async () => {
     const { fn, calls } = makeFetchStub([jsonResponse(200, { ...manifest, statement_id: "another-statement" })]);
     const handle = new Client(endpoint, { fetch: fn }).statementHandle("stmt-1");

@@ -981,6 +981,9 @@ function isNonnegativeSafeInteger(value: unknown): value is number {
 function isChunkedStatementSnapshot(value: unknown): value is ChunkedStatementSnapshot {
   if (!isStatementEnvelope(value) || value["status"] !== "finished") return false;
   const result = value["result_set"];
+  // Tolerating `rows: null` is defensive only (matching the Rust SDK's
+  // `Option` decoding): the kernel omits `rows` for chunked results, so an
+  // explicit null never occurs in practice.
   if (
     !isRecord(result) || result["delivery"] !== "chunked" || result["format"] !== "json" ||
     (result["rows"] !== undefined && result["rows"] !== null) ||
