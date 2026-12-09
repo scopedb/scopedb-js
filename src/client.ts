@@ -407,16 +407,23 @@ export class Client {
     options: RequestOptions = {},
   ): Promise<StatementSnapshot> {
     const url = this.resourceUrl(["statements", statementId]);
-    const raw = await this.requestJson(url, { method: "GET", signal: options.signal });
+    const { value: raw, status } = await this.requestJsonWithStatus(url, {
+      method: "GET",
+      signal: options.signal,
+    });
     if (isChunkedStatementSnapshot(raw)) {
       if (canonicalStatementId(raw.statement_id) !== canonicalStatementId(statementId)) {
-        throw new ScopeDBError("Unexpected", "statement response ID does not match the handle");
+        throw new ScopeDBError("Unexpected", "statement response ID does not match the handle", {
+          httpStatus: status,
+        });
       }
       return this.hydrateChunkedStatement(statementId, raw, options);
     }
     const snapshot = expectResponse(raw, isStatementSnapshot, "statement response");
     if (canonicalStatementId(snapshot.statement_id) !== canonicalStatementId(statementId)) {
-      throw new ScopeDBError("Unexpected", "statement response ID does not match the handle");
+      throw new ScopeDBError("Unexpected", "statement response ID does not match the handle", {
+        httpStatus: status,
+      });
     }
     return snapshot;
   }
@@ -433,9 +440,14 @@ export class Client {
       for (const [index, chunk] of chunks.entries()) {
         options.signal?.throwIfAborted();
         const url = this.resourceUrl(["statements", statementId, "chunks", String(index)]);
-        const rawChunk = await this.requestJson(url, { method: "GET", signal: options.signal });
+        const { value: rawChunk, status } = await this.requestJsonWithStatus(url, {
+          method: "GET",
+          signal: options.signal,
+        });
         if (!isStatementChunkPayload(rawChunk, chunk.num_rows, metadata.fields.length)) {
-          throw new ScopeDBError("Unexpected", "statement chunk response has an invalid body");
+          throw new ScopeDBError("Unexpected", "statement chunk response has an invalid body", {
+            httpStatus: status,
+          });
         }
         for (const row of rawChunk.rows) rows.push(row);
       }
@@ -449,7 +461,7 @@ export class Client {
     options: RequestOptions = {},
   ): Promise<{ result: StatementCancelResult; snapshot?: StatementSnapshot }> {
     const url = this.resourceUrl(["statements", statementId, "cancel"]);
-    const raw = await this.requestJson(url, {
+    const { value: raw, status } = await this.requestJsonWithStatus(url, {
       method: "POST",
       signal: options.signal,
     });
@@ -462,6 +474,11 @@ export class Client {
           value["status"] === "failed"),
       "statement cancellation response",
     );
+    if (canonicalStatementId(validated.statement_id) !== canonicalStatementId(statementId)) {
+      throw new ScopeDBError("Unexpected", "statement response ID does not match the handle", {
+        httpStatus: status,
+      });
+    }
     return {
       result: { statement_id: validated.statement_id, status: validated.status },
       snapshot: isStatementSnapshot(raw) ? raw : undefined,
@@ -472,6 +489,13 @@ export class Client {
     path: string | URL,
     init: RequestInit,
   ): Promise<T> {
+    return (await this.requestJsonWithStatus<T>(path, init)).value;
+  }
+
+  private async requestJsonWithStatus<T>(
+    path: string | URL,
+    init: RequestInit,
+  ): Promise<{ value: T; status: number }> {
     return withCallerAbort(async () => {
       const prepared = await this.prepareJsonRequest(init);
       init.signal?.throwIfAborted();
@@ -479,7 +503,7 @@ export class Client {
       if (!response.ok) {
         throw await responseToError(response);
       }
-      return parseJsonResponse<T>(response);
+      return { value: await parseJsonResponse<T>(response), status: response.status };
     }, init.signal);
   }
 
@@ -1003,7 +1027,8 @@ function isChunkedStatementSnapshot(value: unknown): value is ChunkedStatementSn
   const result = value["result_set"];
   if (
     !isRecord(result) || result["delivery"] !== "chunked" || result["format"] !== "json" ||
-    result["rows"] !== undefined || !isResultSetMetadata(result["metadata"]) ||
+    (result["rows"] !== undefined && result["rows"] !== null) ||
+    !isResultSetMetadata(result["metadata"]) ||
     !Array.isArray(result["chunks"])
   ) return false;
   let total = 0;

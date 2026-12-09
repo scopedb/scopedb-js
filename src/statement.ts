@@ -118,7 +118,7 @@ export class StatementHandle {
     return new StatementHandle(client, statementId, snapshot, pendingChunked);
   }
 
-  /** Returns a caller-owned copy of the latest observation without a request. Immediate chunked completions return undefined until refresh() or wait() fetches the chunks. */
+  /** Returns a caller-owned copy of the latest retained snapshot without a request. Immediate chunked completions return undefined until refresh() or wait() fetches the chunks; after a slim cancellation response, non-terminal poll responses do not replace the retained snapshot. */
   snapshot(): StatementSnapshot | undefined {
     return this.currentSnapshot === undefined
       ? undefined
