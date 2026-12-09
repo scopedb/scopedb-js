@@ -99,9 +99,6 @@ export class StatementHandle {
   ) {
     this.statementId = canonicalStatementId(statementId);
     if (pendingChunked !== undefined) {
-      if (canonicalStatementId(pendingChunked.statement_id) !== this.statementId) {
-        throw new ScopeDBError("Unexpected", "statement response ID does not match the handle");
-      }
       this.pendingChunked = structuredClone(pendingChunked);
     } else if (snapshot !== undefined) {
       this.remember(snapshot, 0);
@@ -221,9 +218,6 @@ export class StatementHandle {
     const observation = ++this.nextObservation;
     try {
       const { result, snapshot } = await this.client.cancelStatement(this.statementId, options);
-      if (canonicalStatementId(result.statement_id) !== this.statementId) {
-        throw new ScopeDBError("Unexpected", "statement response ID does not match the handle");
-      }
       const latest = this.currentSnapshot;
       if (latest !== undefined && statementIsTerminated(latest)) {
         return { statement_id: latest.statement_id, status: latest.status };

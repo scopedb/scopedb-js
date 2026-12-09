@@ -170,6 +170,7 @@ describe("Statement result delivery", () => {
   for (const [name, result_set] of [
     ["unknown delivery", { ...inline, delivery: "unknown" }],
     ["rows with chunked delivery", { ...manifest.result_set, rows: inline.rows }],
+    ["chunks with inline delivery", { ...inline, chunks: manifest.result_set.chunks }],
     ["incorrect chunk total", { ...manifest.result_set, chunks: [] }],
     ["negative chunk size", { ...manifest.result_set, chunks: [{ num_rows: 3, uncompressed_bytes: -1 }] }],
     ["fractional row counts", { ...manifest.result_set, chunks: [

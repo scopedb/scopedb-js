@@ -1009,6 +1009,7 @@ function isStatementProgress(value: unknown): boolean {
 function isStatementResultSet(value: unknown): value is StatementResultSet {
   return isRecord(value) &&
     (value["delivery"] === undefined || value["delivery"] === "inline") &&
+    (value["chunks"] === undefined || value["chunks"] === null) &&
     value["format"] === "json" && isResultSetMetadata(value["metadata"]) &&
     isStatementChunkPayload(value, value["metadata"].num_rows, value["metadata"].fields.length);
 }
