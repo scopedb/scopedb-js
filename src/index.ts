@@ -42,7 +42,6 @@ export type {
   ErrorKind,
   ErrorStatus,
   ScopeDBErrorOptions,
-  StatementTimeoutCause,
   StatementTimeoutDetails,
   WriteErrorDetails,
   WriteErrorReason,

@@ -15,7 +15,7 @@ All significant changes to the ScopeDB JavaScript SDK are documented in this fil
 
 * Add `Table.stats()` to read a table’s row count and compressed and uncompressed sizes in bytes.
 * Support chunked statement result sets: `refresh()` and `wait()` fetch large finished results chunk by chunk, and `snapshot()` remains `undefined` after an immediate chunked completion until then. See [Upgrade from 0.5 to 0.6](docs/migration-0.6.md#fetch-chunked-results-with-refresh-or-wait).
-* Add defensively validated optional error helpers `ScopeDBError.statementTimeout()` (`StatementTimeoutDetails`, `StatementTimeoutCause`), `ScopeDBError.diagnosticAnnotations()` (`DiagnosticAnnotation`), `isConditionNotMatch`, `isConflict`, and advisory `isTransient`.
+* Add defensively validated optional error helpers `ScopeDBError.statementTimeout()` (`StatementTimeoutDetails`), `ScopeDBError.diagnosticAnnotations()` (`DiagnosticAnnotation`), `isConditionNotMatch`, `isConflict`, and advisory `isTransient`.
 
 ### Improvements
 

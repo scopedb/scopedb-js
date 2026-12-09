@@ -42,14 +42,10 @@ export interface WriteErrorDetails {
   readonly outcome: AppendOutcome;
 }
 
-/** Reason a statement terminated with `statement_timeout`. */
-export type StatementTimeoutCause = "queued" | "running" | "estimated" | "unknown";
-
 /** Parsed timeout diagnostics from a terminal `statement_timeout` failure. */
 export interface StatementTimeoutDetails {
   readonly timeoutMs: number;
   readonly estimatedMs?: number;
-  readonly cause: StatementTimeoutCause;
 }
 
 /** UTF-8 byte span annotation in a submitted ScopeQL statement. */
@@ -182,18 +178,9 @@ export class ScopeDBError extends Error {
       if (estimatedSeconds === undefined) return undefined;
       estimatedMs = Math.round(estimatedSeconds * 1_000);
     }
-    let cause: StatementTimeoutCause = "unknown";
-    if (typeof obj["cause"] === "string") {
-      if (obj["cause"] === "queued" || obj["cause"] === "running" || obj["cause"] === "estimated") {
-        cause = obj["cause"];
-      }
-    } else if (estimatedMs !== undefined) {
-      cause = "estimated";
-    }
     return {
       timeoutMs: Math.round(timeoutSeconds * 1_000),
       ...(estimatedMs === undefined ? {} : { estimatedMs }),
-      cause,
     };
   }
 

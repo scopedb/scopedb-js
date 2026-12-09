@@ -878,15 +878,15 @@ describe("Statement recovery and cancellation signals", () => {
         failedStatus("estimated", "stmt-1", {
           code: "statement_timeout",
           message: "estimated",
-          details: { timeout_seconds: 30, estimated_seconds: 120.5, cause: "estimated" },
+          details: { timeout_seconds: 30, estimated_seconds: 120.5 },
         }),
       ),
       jsonResponse(
         200,
-        failedStatus("queued", "stmt-1", {
+        failedStatus("elapsed", "stmt-1", {
           code: "statement_timeout",
-          message: "queued",
-          details: { timeout_seconds: 10, cause: "queued" },
+          message: "elapsed",
+          details: { timeout_seconds: 10 },
         }),
       ),
       jsonResponse(
@@ -905,7 +905,6 @@ describe("Statement recovery and cancellation signals", () => {
       assert.deepEqual(err.statementTimeout(), {
         timeoutMs: 30_000,
         estimatedMs: 120_500,
-        cause: "estimated",
       });
       return true;
     });
@@ -913,7 +912,6 @@ describe("Statement recovery and cancellation signals", () => {
       assert.ok(err instanceof ScopeDBError);
       assert.deepEqual(err.statementTimeout(), {
         timeoutMs: 10_000,
-        cause: "queued",
       });
       return true;
     });
