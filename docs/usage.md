@@ -12,7 +12,7 @@ Follow the [quickstart](../README.md#run-a-query) for your first query. This gui
 - [Read or change table schemas](#read-or-change-table-schemas): inspect, preview, and apply definitions.
 - [Timeouts and HTTP options](#timeouts-and-http-options) and [Errors](#errors): bound work and choose a recovery action.
 
-This guide describes the 0.5 API. For upgrades from 0.4, see [the migration guide](migration-0.5.md); use the documentation included with your installed package for that release.
+This guide describes the 0.6 API. For upgrades from 0.5, see [the migration guide](migration-0.6.md); use the documentation included with your installed package for that release.
 
 ## Connect to ScopeDB
 

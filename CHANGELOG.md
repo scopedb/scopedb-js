@@ -6,7 +6,7 @@ All significant changes to the ScopeDB JavaScript SDK are documented in this fil
 
 ### Breaking Changes
 
-* Change `StatementHandle.cancel()` to return `Promise<StatementCancelResult>` (`{ statement_id, status }` with a terminal `cancelled`, `finished`, or `failed` status) instead of `Promise<StatementSnapshot>`, because ScopeDB v0.8.0 slimmed the cancellation response. Call `wait()` or `refresh()` after `cancel()` for the result set or failure details. See [Upgrade from 0.5 to 0.6](docs/migration-0.6.md#handle-the-new-cancel-result).
+* Change `StatementHandle.cancel()` to return `Promise<StatementCancelResult>` (`{ statement_id, status }` with a terminal `cancelled`, `finished`, or `failed` status) instead of `Promise<StatementSnapshot>`, because the server returns only the terminal outcome from the cancellation request. Call `wait()` or `refresh()` after `cancel()` for the result set or failure details. See [Upgrade from 0.5 to 0.6](docs/migration-0.6.md#handle-the-new-cancel-result).
 * Require the modern `{"error": {"code", "message", "details?"}}` HTTP error envelope and remove legacy `AppendRowError`, `AppendRowsError.rowErrors`, `AppendRowsError.rowErrorsTruncated`, `AppendRowsErrorPayload.row_errors`, and `AppendRowsErrorPayload.row_errors_truncated`.
 * Remove legacy `"log"` string shorthand compatibility for `CatalogColumnIndex.analyzer`; omit `analyzer` or pass `null`/`{}` for the default analyzer, or `{"patterns": [...]}` for custom patterns.
 * Disable automatic HTTP redirect following (`redirect: "manual"`) by default so mutations cannot silently replay across hops, and validate exact HTTP `200` (terminal) / `202` (active) status codes on `POST /v1/statements`.
@@ -14,7 +14,7 @@ All significant changes to the ScopeDB JavaScript SDK are documented in this fil
 ### New Features
 
 * Add `Table.stats()` to read a table’s row count and compressed and uncompressed sizes in bytes.
-* Support ScopeDB v0.8.0 chunked statement result sets: `refresh()` and `wait()` fetch large finished results chunk by chunk, and `snapshot()` remains `undefined` after an immediate chunked completion until then. See [Upgrade from 0.5 to 0.6](docs/migration-0.6.md#fetch-chunked-results-with-refresh-or-wait).
+* Support chunked statement result sets: `refresh()` and `wait()` fetch large finished results chunk by chunk, and `snapshot()` remains `undefined` after an immediate chunked completion until then. See [Upgrade from 0.5 to 0.6](docs/migration-0.6.md#fetch-chunked-results-with-refresh-or-wait).
 * Add defensively validated optional error helpers `ScopeDBError.statementTimeout()` (`StatementTimeoutDetails`, `StatementTimeoutCause`), `ScopeDBError.diagnosticAnnotations()` (`DiagnosticAnnotation`), `isConditionNotMatch`, `isConflict`, and advisory `isTransient`.
 
 ### Improvements
