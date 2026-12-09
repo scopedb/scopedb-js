@@ -259,7 +259,7 @@ describe("Table.append — request and response contracts", () => {
     }
   });
 
-  it("preserves row-level rejection details and classifies HTTP 408 / 503 / unreadable bodies", async () => {
+  it("classifies modern 400 / 408 / 503 / unreadable bodies and rejects legacy error envelopes", async () => {
     const cause = new Error("response body interrupted");
     const unreadable = new Response(
       new ReadableStream({
@@ -276,20 +276,21 @@ describe("Table.append — request and response contracts", () => {
       },
     );
     const { fn } = makeFetchStub([
-      jsonResponse(422, {
-        message: "row validation failed",
-        code: "ingest_failure",
-        details: {
-          status: "rejected",
-          row_errors: [
-            { row_index: 1, column: "id", message: "expected int, got string" },
-          ],
-          row_errors_truncated: false,
+      jsonResponse(400, {
+        error: {
+          code: "bad_request",
+          message: "row validation failed",
         },
       }),
       jsonResponse(408, {
-        message: "admission timed out",
-        retryable: true,
+        error: {
+          code: "request_timeout",
+          message: "admission timed out",
+          retryable: true,
+        },
+      }),
+      jsonResponse(422, {
+        message: "legacy row validation failed",
         code: "ingest_failure",
         details: { status: "rejected" },
       }),
@@ -302,9 +303,7 @@ describe("Table.append — request and response contracts", () => {
       (err: unknown) => {
         assert.ok(err instanceof AppendRowsError);
         assert.equal(err.outcome, "failed");
-        assert.deepEqual(err.rowErrors, [
-          { row_index: 1, column: "id", message: "expected int, got string" },
-        ]);
+        assert.equal(err.code, "bad_request");
         assert.ok(err.isPermanent());
         return true;
       },
@@ -316,6 +315,17 @@ describe("Table.append — request and response contracts", () => {
         assert.ok(err instanceof AppendRowsError);
         assert.equal(err.outcome, "failed");
         assert.equal(err.writeDetails, undefined);
+        assert.equal(err.retryable, false);
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      () => table.append('{"id":"bad"}'),
+      (err: unknown) => {
+        assert.ok(err instanceof AppendRowsError);
+        assert.equal(err.outcome, "ambiguous");
+        assert.equal(err.httpStatus, 422);
         assert.equal(err.retryable, false);
         return true;
       },
@@ -519,7 +529,7 @@ describe("Write timeouts and cancellation", () => {
       writeTimeoutMs: 1,
       fetch: async (_input, init) => {
         receivedSignal = init?.signal;
-        return jsonResponse(200, pendingStatus());
+        return jsonResponse(202, pendingStatus());
       },
     });
     await stmtClient.statement("SELECT 1").submit({ signal: controller.signal });

@@ -32,6 +32,177 @@ import {
 
 const noDelay = { initialDelayMs: 0, maxDelayMs: 0 };
 
+describe("Statement result delivery", () => {
+  const inline = {
+    metadata: { fields: [{ name: "value", data_type: "string" as const }], num_rows: 3 },
+    format: "json" as const,
+    rows: [["one"], [null], ["three"]],
+  };
+  const finished = finishedStatus(inline);
+  const manifest = {
+    ...finished,
+    result_set: {
+      metadata: inline.metadata,
+      format: "json",
+      delivery: "chunked",
+      chunks: [{ num_rows: 2, uncompressed_bytes: 16 }, { num_rows: 1, uncompressed_bytes: 11 }],
+    },
+  };
+  const chunk0 = { rows: inline.rows.slice(0, 2) };
+  const chunk1 = { rows: inline.rows.slice(2) };
+  const endpoint = "https://example.com";
+  const statements = "/v1/statements";
+  const path = statements + "/stmt-1";
+
+  for (const delivery of [undefined, "inline"]) {
+    it(`accepts ${delivery ?? "omitted"} delivery on submit and refresh`, async () => {
+      const snapshot = { ...finished, result_set: { ...inline, delivery } };
+      const { fn } = makeFetchStub([jsonResponse(200, snapshot), jsonResponse(200, snapshot)]);
+      const client = new Client(endpoint, { fetch: fn });
+      const submitted = await client.statement("SELECT value").submit();
+      for (const observation of [submitted.snapshot(), await client.statementHandle("stmt-1").refresh()]) {
+        assert.ok(observation?.status === "finished");
+        assert.deepEqual(observation.result_set.rows, inline.rows);
+      }
+    });
+  }
+
+  for (const immediate of [true, false]) {
+    it(`fetches chunks in order after a ${immediate ? "submission" : "poll"} manifest`, async () => {
+      const responses = immediate ? [] : [jsonResponse(202, runningStatus())];
+      const { fn, calls } = makeFetchStub([
+        ...responses, jsonResponse(200, manifest), jsonResponse(200, chunk0), jsonResponse(200, chunk1),
+      ]);
+      const handle = await new Client(endpoint, { fetch: fn }).statement("SELECT value").submit();
+      if (immediate) {
+        assert.equal(handle.snapshot(), undefined);
+        assert.deepEqual(await handle.cancel(), { statement_id: "stmt-1", status: "finished" });
+        assert.equal(calls.length, 1);
+      }
+      assert.deepEqual((await handle.wait(noDelay)).toObjects(), [
+        { value: "one" }, { value: null }, { value: "three" },
+      ]);
+      assert.deepEqual(handle.snapshot(), finished);
+      assert.deepEqual(await handle.refresh(), finished);
+      await handle.wait();
+      assert.deepEqual(calls.map(({ url, init }) => [init?.method, new URL(url).pathname]), [
+        ["POST", statements], ...(immediate ? [] : [["GET", path]]),
+        ["GET", path + "/chunks/0"], ["GET", path + "/chunks/1"],
+      ]);
+    });
+  }
+
+  it("rejects a mismatched poll manifest before requesting any chunks", async () => {
+    const { fn, calls } = makeFetchStub([jsonResponse(200, { ...manifest, statement_id: "another-statement" })]);
+    const handle = new Client(endpoint, { fetch: fn }).statementHandle("stmt-1");
+    await assert.rejects(handle.refresh(), (error) => {
+      assert.ok(error instanceof ScopeDBError);
+      assert.equal(error.kind, "Unexpected");
+      assert.equal(error.httpStatus, 200);
+      assert.equal(error.message, "statement response ID does not match the handle");
+      assert.equal(error.statementId, "stmt-1");
+      return true;
+    });
+    assert.deepEqual(calls.map(({ url, init }) => [init?.method, new URL(url).pathname]), [["GET", path]]);
+  });
+
+  it("finishes an empty chunked poll without requesting a chunk", async () => {
+    const empty = emptyResultSet();
+    const { fn, calls } = makeFetchStub([jsonResponse(200, {
+      ...manifest, result_set: { ...manifest.result_set, metadata: empty.metadata, chunks: [] },
+    })]);
+    const handle = new Client(endpoint, { fetch: fn }).statementHandle("stmt-1");
+    assert.deepEqual(await handle.refresh(), finishedStatus(empty));
+    assert.equal(calls.length, 1);
+  });
+
+  for (const status of [503, 404]) {
+    it(`restarts chunk fetching after HTTP ${status}`, async () => {
+      const { fn, calls } = makeFetchStub([
+        jsonResponse(200, manifest), jsonResponse(200, chunk0), jsonResponse(status, { message: "unavailable" }),
+        jsonResponse(200, chunk0), jsonResponse(200, chunk1),
+      ]);
+      const handle = await new Client(endpoint, { fetch: fn }).statement("SELECT value").submit();
+      await assert.rejects(handle.wait(), { httpStatus: status, statementId: "stmt-1" });
+      assert.equal(handle.snapshot(), undefined);
+      assert.deepEqual(await handle.refresh(), finished);
+      assert.deepEqual(calls.slice(1).map(({ url }) => new URL(url).pathname),
+        [0, 1, 0, 1].map((i) => path + "/chunks/" + i));
+    });
+  }
+
+  it("marks a temporary chunk error persistent after execute admits the statement", async () => {
+    const { fn } = makeFetchStub([jsonResponse(200, manifest), jsonResponse(503, { message: "unavailable" })]);
+    const statement = new Client(endpoint, { fetch: fn }).statement("SELECT value");
+    await assert.rejects(statement.execute(), (error) => {
+      assert.ok(error instanceof ScopeDBError);
+      assert.equal(error.httpStatus, 503);
+      assert.equal(error.statementId, "stmt-1");
+      assert.ok(error.isPersistent());
+      return true;
+    });
+  });
+
+  it("preserves the caller's abort reason during chunk fetching and allows a fresh read", async () => {
+    const controller = new AbortController();
+    const reason = new ScopeDBError("Unexpected", "caller stopped").setTemporary();
+    const started = new Deferred<void>();
+    const { fn } = makeFetchStub([jsonResponse(200, manifest), jsonResponse(200, chunk0), jsonResponse(200, chunk1)]);
+    const client = new Client(endpoint, {
+      fetch: (url, init) => {
+        if (init?.signal === controller.signal) {
+          started.resolve();
+          return new Promise<Response>(() => {});
+        }
+        return fn(url, init);
+      },
+    });
+    const handle = await client.statement("SELECT value").submit();
+    const reading = handle.wait({ signal: controller.signal });
+    await started.promise;
+    controller.abort(reason);
+    await assert.rejects(reading, (error) => error === reason);
+    assert.equal(reason.statementId, undefined);
+    assert.equal(reason.retryable, true);
+    assert.deepEqual(await handle.refresh(), finished);
+  });
+
+  for (const [name, result_set] of [
+    ["unknown delivery", { ...inline, delivery: "unknown" }],
+    ["rows with chunked delivery", { ...manifest.result_set, rows: inline.rows }],
+    ["chunks with inline delivery", { ...inline, chunks: manifest.result_set.chunks }],
+    ["incorrect chunk total", { ...manifest.result_set, chunks: [] }],
+    ["negative chunk size", { ...manifest.result_set, chunks: [{ num_rows: 3, uncompressed_bytes: -1 }] }],
+    ["fractional row counts", { ...manifest.result_set, chunks: [
+      { num_rows: 1.5, uncompressed_bytes: 8 }, { num_rows: 1.5, uncompressed_bytes: 8 },
+    ] }],
+  ] as const) {
+    it(`rejects a manifest with ${name}`, async () => {
+      const { fn, calls } = makeFetchStub([jsonResponse(200, { ...manifest, result_set })]);
+      const client = new Client(endpoint, { fetch: fn });
+      await assert.rejects(client.statement("SELECT value").submit(), {
+        kind: "Unexpected", message: "statement response has an invalid body",
+      });
+      assert.equal(calls.length, 1);
+    });
+  }
+
+  for (const [name, rows] of [
+    ["row count", [["one"]]], ["row width", [["one"], []]], ["cell type", [["one"], [2]]],
+  ] as const) {
+    it(`rejects an invalid chunk ${name} and retains the manifest`, async () => {
+      const { fn } = makeFetchStub([
+        jsonResponse(200, manifest), jsonResponse(200, { rows }), jsonResponse(200, chunk0), jsonResponse(200, chunk1),
+      ]);
+      const handle = await new Client(endpoint, { fetch: fn }).statement("SELECT value").submit();
+      await assert.rejects(handle.refresh(), {
+        kind: "Unexpected", message: "statement chunk response has an invalid body", statementId: "stmt-1",
+      });
+      assert.deepEqual(await handle.refresh(), finished);
+    });
+  }
+});
+
 describe("Statement.submit", () => {
   it("sends POST /v1/statements with gzip compression and optional fields", async () => {
     const status = pendingStatus("server-id");
@@ -47,11 +218,11 @@ describe("Statement.submit", () => {
     assert.equal(handle.snapshot()?.status, "pending");
     assert.equal(calls.length, 1);
     const call = calls[0]!;
-    assert.ok(call.url.endsWith("/v1/statements?format=json"));
+    assert.ok(call.url.endsWith("/v1/statements"));
     assert.equal((call.init as RequestInit).method, "POST");
     const headers = new Headers(call.init?.headers);
     assert.equal(headers.get("Content-Encoding"), "gzip");
-    assert.ok(headers.get("X-ScopeDB-Uncompressed-Content-Length") !== null);
+    assert.equal(headers.get("X-ScopeDB-Uncompressed-Content-Length"), null);
 
     const body = parseJsonRequestBody(call.init) as Record<string, unknown>;
     assert.equal(body["statement"], "SELECT 1");
@@ -105,12 +276,12 @@ describe("Statement.submit", () => {
   it("accepts equivalent UUID spellings for statement handles", async () => {
     const canonical = "01890a5d-4ac8-7c3f-b8a2-2f50f2dca7c4";
     for (const supplied of [canonical.toUpperCase(), canonical.replaceAll("-", ""), `{${canonical}}`]) {
-      const { fn, calls } = makeFetchStub([jsonResponse(200, runningStatus(canonical))]);
+      const { fn, calls } = makeFetchStub([jsonResponse(202, runningStatus(canonical))]);
       const client = new Client("https://example.com", { fetch: fn });
       const handle = client.statementHandle(supplied);
       assert.equal(handle.statementId, canonical);
       assert.equal((await handle.refresh()).statement_id, canonical);
-      assert.ok(calls[0]!.url.endsWith(`/statements/${canonical}?format=json`));
+      assert.ok(calls[0]!.url.endsWith(`/statements/${canonical}`));
     }
   });
 });
@@ -132,7 +303,7 @@ describe("StatementHandle.refresh and snapshot", () => {
       assert.equal(calls.length, 1);
       assert.equal(
         calls[0]!.url,
-        "http://localhost:8080/v1/statements/stmt%2F99?format=json",
+        "http://localhost:8080/v1/statements/stmt%2F99",
       );
       assert.deepEqual(first, terminal);
       assert.deepEqual(second, terminal);
@@ -150,9 +321,9 @@ describe("StatementHandle.refresh and snapshot", () => {
       const response = new Deferred<Response>();
       let calls = 0;
       const client = new Client("https://example.com", {
-        fetch: async (_url, init) => {
+        fetch: async () => {
           calls++;
-          if (init?.method === "POST") return jsonResponse(200, terminal);
+          if (calls === 2) return jsonResponse(200, terminal);
           started.resolve();
           return response.promise;
         },
@@ -160,8 +331,9 @@ describe("StatementHandle.refresh and snapshot", () => {
       const handle = client.statementHandle("stmt-1");
       const refreshing = handle.refresh();
       await started.promise;
-      const cancelled = await handle.cancel();
-      cancelled.progress.compute_seconds = 999;
+      const newer = await handle.refresh();
+      assert.deepEqual(newer, terminal);
+      newer.statement_id = "changed";
       response.resolve(jsonResponse(200, runningStatus()));
 
       assert.equal((await refreshing).status, terminal.status);
@@ -340,12 +512,9 @@ describe("StatementHandle.wait and cancel", () => {
   });
 
   it("cancels active statements and skips network requests once terminal", async () => {
-    for (const terminal of [
-      finishedStatus(emptyResultSet()),
-      failedStatus("execution failed"),
-      cancelledStatus(),
-    ]) {
-      const { fn, calls } = makeFetchStub([jsonResponse(200, terminal)]);
+    for (const status of ["finished", "failed", "cancelled"] as const) {
+      const result = { statement_id: "stmt-1", status };
+      const { fn, calls } = makeFetchStub([jsonResponse(200, result)]);
       const client = new Client("http://localhost:8080", { fetch: fn });
       const handle = client.statementHandle("stmt-1");
 
@@ -353,30 +522,14 @@ describe("StatementHandle.wait and cancel", () => {
       const second = await handle.cancel();
 
       assert.equal(calls.length, 1);
-      assert.ok(calls[0]!.url.endsWith("/v1/statements/stmt-1/cancel?format=json"));
+      assert.ok(calls[0]!.url.endsWith("/v1/statements/stmt-1/cancel"));
       assert.equal((calls[0]!.init as RequestInit).method, "POST");
-      assert.equal(first.status, terminal.status);
-      assert.equal(second.status, terminal.status);
+      assert.deepEqual(first, result);
+      assert.deepEqual(second, first);
     }
   });
 
-  it("retains the full result when completion races with cancellation", async () => {
-    const response = finishedStatus({
-      metadata: { fields: [{ name: "id", data_type: "int" }], num_rows: 1 },
-      format: "json",
-      rows: [["7"]],
-    });
-    response.progress.compute_seconds = 0.125;
-    const { fn, calls } = makeFetchStub([jsonResponse(200, response)]);
-    const handle = new Client("https://example.com", { fetch: fn })
-      .statementHandle("stmt-1");
-    assert.deepEqual(await handle.cancel(), response);
-    assert.equal(handle.snapshot()?.progress?.compute_seconds, 0.125);
-    assert.equal((await handle.wait()).toObjects()[0]?.["id"], 7n);
-    assert.equal(calls.length, 1);
-  });
-
-  it("preserves complete failure details after a cancellation still observes running", async () => {
+  it("fetches complete failure details after a slim failed cancellation response", async () => {
     const failure = {
       ...failedStatus("later failure"),
       error: {
@@ -385,16 +538,16 @@ describe("StatementHandle.wait and cancel", () => {
         details: { phase: "commit" },
       },
     };
-    const client = new Client("https://example.com", {
-      fetch: async (_url, init) =>
-        jsonResponse(200, init?.method === "POST" ? runningStatus() : failure),
-    });
+    const result = { statement_id: "stmt-1", status: "failed" };
+    const { fn, calls } = makeFetchStub([jsonResponse(200, result), jsonResponse(200, failure)]);
+    const client = new Client("https://example.com", { fetch: fn });
     const handle = client.statementHandle("stmt-1");
-    assert.equal((await handle.cancel()).status, "running");
+    assert.deepEqual(await handle.cancel(), result);
     await assert.rejects(handle.wait(), (error) => {
       assert.ok(error instanceof ScopeDBError);
       assert.equal(error.kind, "StatementFailed");
       assert.equal(error.code, "future_failure");
+      assert.deepEqual(error.statementDetails, failure.error);
       assert.deepEqual(error.details, { phase: "commit" });
       return true;
     });
@@ -403,7 +556,80 @@ describe("StatementHandle.wait and cancel", () => {
       (snapshot.error.details as { phase: string }).phase = "changed";
     }
     assert.deepEqual(handle.snapshot(), failure);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1]!.init?.method, "GET");
+    assert.ok(calls[1]!.url.endsWith("/v1/statements/stmt-1"));
   });
+
+  it("caches a slim cancelled result independently of callers and the last snapshot", async () => {
+    const previous = runningStatus();
+    const result = { statement_id: "stmt-1", status: "cancelled" };
+    const { fn, calls } = makeFetchStub([jsonResponse(200, previous), jsonResponse(200, result)]);
+    const handle = new Client("https://example.com", { fetch: fn }).statementHandle("stmt-1");
+    await handle.refresh();
+    const first = await handle.cancel();
+    assert.deepEqual(first, result);
+    first.status = "finished";
+    (await handle.cancel()).statement_id = "changed";
+    assert.deepEqual(await handle.cancel(), result);
+    assert.deepEqual(handle.snapshot(), previous);
+    await assert.rejects(handle.wait(), { name: "ScopeDBError", kind: "StatementCancelled", statementId: "stmt-1" });
+    assert.deepEqual(calls.map(({ init }) => init?.method), ["GET", "POST"]);
+  });
+
+  it("fetches the result set after a slim finished cancellation response", async () => {
+    const result = { statement_id: "stmt-1", status: "finished" };
+    const finished = finishedStatus({
+      metadata: { fields: [{ name: "id", data_type: "int" }], num_rows: 1 },
+      format: "json",
+      rows: [["7"]],
+    });
+    const { fn, calls } = makeFetchStub([jsonResponse(200, result), jsonResponse(200, finished)]);
+    const handle = new Client("https://example.com", { fetch: fn }).statementHandle("stmt-1");
+    assert.deepEqual(await handle.cancel(), result);
+    assert.equal(handle.snapshot(), undefined);
+    assert.deepEqual((await handle.wait()).first(), { id: 7n });
+    assert.deepEqual(calls.map(({ init }) => init?.method), ["POST", "GET"]);
+    assert.ok(calls[1]!.url.endsWith("/v1/statements/stmt-1"));
+  });
+
+  for (const [statement_id, status, message] of [
+    ["another-statement", "cancelled", "statement response ID does not match the handle"],
+    ["", "finished", "statement cancellation response has an invalid body"],
+    ["stmt-1", "running", "statement cancellation response has an invalid body"],
+    ["stmt-1", "unknown", "statement cancellation response has an invalid body"],
+  ]) {
+    it(`rejects cancellation with ID "${statement_id}" and status "${status}" without caching it`, async () => {
+      const valid = { statement_id: "stmt-1", status: "finished" };
+      const { fn } = makeFetchStub([jsonResponse(200, { statement_id, status }), jsonResponse(200, valid)]);
+      const handle = new Client("https://example.com", { fetch: fn }).statementHandle("stmt-1");
+      await assert.rejects(handle.cancel(), { kind: "Unexpected", statementId: "stmt-1", message });
+      assert.deepEqual(await handle.cancel(), valid);
+    });
+  }
+
+  for (const outcome of ["pending", "running", "HTTP 503"]) {
+    it(`stops waiting when an in-flight poll returns ${outcome} after cancellation`, { timeout: 1_000 }, async () => {
+      const started = new Deferred<void>();
+      const response = new Deferred<Response>();
+      const client = new Client("https://example.com", {
+        fetch: async (_url, init) => {
+          if (init?.method === "POST") return jsonResponse(200, { statement_id: "stmt-1", status: "cancelled" });
+          started.resolve();
+          return response.promise;
+        },
+      });
+      const handle = client.statementHandle("stmt-1");
+      const waiting = handle.wait({ initialDelayMs: 2_000, maxDelayMs: 2_000 });
+      await started.promise;
+      await handle.cancel();
+      response.resolve(outcome === "HTTP 503"
+        ? jsonResponse(503, { message: "unavailable" })
+        : jsonResponse(200, outcome === "pending" ? pendingStatus() : runningStatus()));
+      await assert.rejects(waiting, { name: "ScopeDBError", kind: "StatementCancelled", statementId: "stmt-1" });
+      assert.equal(handle.snapshot(), undefined);
+    });
+  }
 });
 
 describe("Statement recovery and cancellation signals", () => {
@@ -470,8 +696,8 @@ describe("Statement recovery and cancellation signals", () => {
 
   it("keeps structured HTTP 503 submissions ambiguous through submit and query", async () => {
     const { fn, calls } = makeFetchStub([
-      jsonResponse(503, { code: "unavailable", message: "draining" }),
-      jsonResponse(503, { code: "unavailable", message: "draining" }),
+      jsonResponse(503, { error: { code: "service_unavailable", message: "draining" } }),
+      jsonResponse(503, { error: { code: "service_unavailable", message: "draining" } }),
     ]);
     const client = new Client("https://example.com", { fetch: fn });
     for (const op of [() => client.statement("SELECT 1").submit(), () => client.query("SELECT 1")]) {
@@ -480,7 +706,7 @@ describe("Statement recovery and cancellation signals", () => {
         assert.equal(error.code, "statement_submission_outcome_unknown");
         assert.equal(error.retryable, false);
         assert.ok(error.cause instanceof ScopeDBError);
-        assert.equal(error.cause.code, "unavailable");
+        assert.equal(error.cause.code, "service_unavailable");
         assert.equal(error.statementId, undefined);
         return true;
       });
@@ -495,17 +721,19 @@ describe("Statement recovery and cancellation signals", () => {
       const client = new Client("https://example.com", {
         fetch: async (url, init) => {
           methods.push(init?.method);
-          if (methods.length === 1) return jsonResponse(200, runningStatus());
-          assert.ok(String(url).endsWith("/statements/stmt-1?format=json"));
+          if (methods.length === 1) return jsonResponse(202, runningStatus());
+          assert.ok(String(url).endsWith("/statements/stmt-1"));
           if (methods.length === 2) {
             if (failure === "transport") throw cause;
             return jsonResponse(
               503,
               {
-                code: "unavailable",
-                message: "temporarily unavailable",
-                retryable: true,
-                details: { phase: "read" },
+                error: {
+                  code: "service_unavailable",
+                  message: "temporarily unavailable",
+                  retryable: true,
+                  details: { phase: "read" },
+                },
               },
               { "X-Request-Id": "poll-request", "Retry-After": "2" },
             );
@@ -522,7 +750,7 @@ describe("Statement recovery and cancellation signals", () => {
         if (failure === "transport") {
           assert.equal(error.cause, cause);
         } else {
-          assert.equal(error.code, "unavailable");
+          assert.equal(error.code, "service_unavailable");
           assert.equal(error.message, "temporarily unavailable");
           assert.equal(error.httpStatus, 503);
           assert.equal(error.requestId, "poll-request");
@@ -545,8 +773,8 @@ describe("Statement recovery and cancellation signals", () => {
     it(`retains a handle's identity and temporary classification after ${method} fails`, async () => {
       const snapshot = runningStatus();
       const { fn, calls } = makeFetchStub([
-        jsonResponse(200, snapshot),
-        jsonResponse(503, { code: "unavailable", message: "try again" }),
+        jsonResponse(202, snapshot),
+        jsonResponse(503, { error: { code: "service_unavailable", message: "try again" } }),
         jsonResponse(200, finishedStatus(emptyResultSet())),
       ]);
       const client = new Client("https://example.com", { fetch: fn });
@@ -571,7 +799,7 @@ describe("Statement recovery and cancellation signals", () => {
   it("retains the server-assigned ID when execute fails after submission", async () => {
     const { fn } = makeFetchStub([
       jsonResponse(202, runningStatus("server-id")),
-      jsonResponse(503, { code: "unavailable", message: "draining" }),
+      jsonResponse(503, { error: { code: "service_unavailable", message: "draining" } }),
     ]);
     const client = new Client("https://example.com", { fetch: fn });
     await assert.rejects(client.statement("SELECT 1").execute(noDelay), (error) => {
@@ -591,7 +819,7 @@ describe("Statement recovery and cancellation signals", () => {
       const client = new Client("https://example.com", {
         fetch: async (_url, init) => {
           if (operation === "query" && init?.method === "POST") {
-            return jsonResponse(200, runningStatus());
+            return jsonResponse(202, runningStatus());
           }
           started.resolve();
           return new Promise<Response>(() => {});
@@ -642,6 +870,64 @@ describe("Statement recovery and cancellation signals", () => {
       await assert.rejects(waiting, (error: unknown) => error === reason);
     });
   }
+
+  it("parses statementTimeout, diagnosticAnnotations, and rejects mismatched submit HTTP status", async () => {
+    const { fn } = makeFetchStub([
+      jsonResponse(
+        200,
+        failedStatus("estimated", "stmt-1", {
+          code: "statement_timeout",
+          message: "estimated",
+          details: { timeout_seconds: 30, estimated_seconds: 120.5 },
+        }),
+      ),
+      jsonResponse(
+        200,
+        failedStatus("elapsed", "stmt-1", {
+          code: "statement_timeout",
+          message: "elapsed",
+          details: { timeout_seconds: 10 },
+        }),
+      ),
+      jsonResponse(
+        200,
+        failedStatus("bad", "stmt-1", {
+          code: "bad_request",
+          message: "bad",
+          details: { annotations: [{ start: 7, end: 11, message: "unknown" }] },
+        }),
+      ),
+      jsonResponse(200, pendingStatus("stmt-bad-status")),
+    ]);
+    const client = new Client("https://example.com", { fetch: fn });
+    await assert.rejects(client.query("SELECT 1"), (err: unknown) => {
+      assert.ok(err instanceof ScopeDBError);
+      assert.deepEqual(err.statementTimeout(), {
+        timeoutMs: 30_000,
+        estimatedMs: 120_500,
+      });
+      return true;
+    });
+    await assert.rejects(client.query("SELECT 1"), (err: unknown) => {
+      assert.ok(err instanceof ScopeDBError);
+      assert.deepEqual(err.statementTimeout(), {
+        timeoutMs: 10_000,
+      });
+      return true;
+    });
+    await assert.rejects(client.query("SELECT oops"), (err: unknown) => {
+      assert.ok(err instanceof ScopeDBError);
+      assert.deepEqual(err.diagnosticAnnotations(), [
+        { start: 7, end: 11, message: "unknown" },
+      ]);
+      return true;
+    });
+    await assert.rejects(client.statement("SELECT 1").submit(), (err: unknown) => {
+      assert.ok(err instanceof ScopeDBError);
+      assert.match(err.message, /HTTP 200 for pending/);
+      return true;
+    });
+  });
 });
 
 function runningWithProgress(nanos: number, rows: number) {

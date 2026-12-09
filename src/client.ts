@@ -21,13 +21,16 @@ import {
   writeErrorDetailsFromCause,
 } from "./errors.js";
 import type {
-  AppendRowError,
-  AppendRowsErrorPayload,
   AppendRowsResult,
+  ChunkedStatementSnapshot,
+  ResultSetMetadata,
+  StatementCancelResult,
   StatementErrorDetails,
   StatementRequest,
   StatementResultSet,
   StatementSnapshot,
+  StatementSnapshotFinished,
+  StatementSubmission,
 } from "./protocol.js";
 import {
   Catalog,
@@ -38,7 +41,7 @@ import {
   validateCatalogResponse,
 } from "./catalog.js";
 import type { ResultSet } from "./result.js";
-import { isDataType } from "./protocol.js";
+import { canonicalStatementId, isDataType } from "./protocol.js";
 import { Statement, StatementHandle } from "./statement.js";
 import type { WaitOptions } from "./statement.js";
 import {
@@ -230,11 +233,13 @@ export class Client {
             if (writing) {
               const rejected = valid && response.status >= 400 && response.status < 500 &&
                 response.status !== 408 && failure.code !== undefined;
+              const retryableWrite = rejected && response.status === 429 &&
+                failure.serverRetryable !== false;
               failure = new ScopeDBError("CatalogFailed", failure.message, {
                 ...failure,
                 cause: failure,
                 catalogOutcome: rejected ? "rejected" : "unknown",
-                status: rejected ? "permanent" : "persistent",
+                status: retryableWrite ? "temporary" : rejected ? "permanent" : "persistent",
               });
               for (const [key, value] of error.context()) failure.withContext(key, value);
             }
@@ -295,8 +300,6 @@ export class Client {
         {
           message,
           status: "failed",
-          row_errors: [],
-          row_errors_truncated: false,
         },
         message,
       );
@@ -308,11 +311,9 @@ export class Client {
       throw new AppendRowsError({
         message,
         status: "failed",
-        row_errors: [],
-        row_errors_truncated: false,
       }, message);
     }
-    const { body } = await gzipJsonRequestBody(ndjson);
+    const body = await gzipJsonRequestBody(ndjson);
     const url = this.resourceUrl([
       "catalog",
       "databases",
@@ -359,19 +360,33 @@ export class Client {
   async submitStatement(
     request: StatementRequest,
     options: RequestOptions = {},
-  ): Promise<StatementSnapshot> {
+  ): Promise<StatementSubmission> {
     const url = this.resourceUrl(["statements"]);
-    url.searchParams.set("format", request.format);
     try {
-      return expectResponse(
-        await this.requestJson(url, {
-          method: "POST",
-          body: JSON.stringify(request),
-          signal: options.signal,
-        }),
-        isStatementSnapshot,
-        "statement response",
-      );
+      const { value: raw, status } = await this.requestJsonWithStatus<unknown>(url, {
+        method: "POST",
+        body: JSON.stringify(request),
+        signal: options.signal,
+      });
+      if (isChunkedStatementSnapshot(raw)) {
+        if (status !== 200) {
+          throw new ScopeDBError("Unexpected", `statement submission returned HTTP ${status} for finished statement`, {
+            httpStatus: status,
+          });
+        }
+        return { kind: "chunked", manifest: raw };
+      }
+      const snapshot = expectResponse(raw, isStatementSnapshot, "statement response");
+      const active = snapshot.status === "pending" || snapshot.status === "running";
+      const expectedStatus = active ? 202 : 200;
+      if (status !== expectedStatus) {
+        throw new ScopeDBError(
+          "Unexpected",
+          `statement submission returned HTTP ${status} for ${snapshot.status} statement`,
+          { httpStatus: status },
+        );
+      }
+      return { kind: "snapshot", snapshot };
     } catch (cause) {
       if (options.signal?.aborted || !(cause instanceof ScopeDBError)) throw cause;
       const status = cause.httpStatus;
@@ -404,38 +419,92 @@ export class Client {
     options: RequestOptions = {},
   ): Promise<StatementSnapshot> {
     const url = this.resourceUrl(["statements", statementId]);
-    url.searchParams.set("format", "json");
-    return expectResponse(
-      await this.requestJson(url, {
-        method: "GET",
-        signal: options.signal,
-      }),
-      isStatementSnapshot,
-      "statement response",
-    );
+    const { value: raw, status } = await this.requestJsonWithStatus(url, {
+      method: "GET",
+      signal: options.signal,
+    });
+    if (isChunkedStatementSnapshot(raw)) {
+      if (canonicalStatementId(raw.statement_id) !== canonicalStatementId(statementId)) {
+        throw new ScopeDBError("Unexpected", "statement response ID does not match the handle", {
+          httpStatus: status,
+        });
+      }
+      return this.hydrateChunkedStatement(statementId, raw, options);
+    }
+    const snapshot = expectResponse(raw, isStatementSnapshot, "statement response");
+    if (canonicalStatementId(snapshot.statement_id) !== canonicalStatementId(statementId)) {
+      throw new ScopeDBError("Unexpected", "statement response ID does not match the handle", {
+        httpStatus: status,
+      });
+    }
+    return snapshot;
+  }
+
+  /** @internal */
+  async hydrateChunkedStatement(
+    statementId: string,
+    manifest: ChunkedStatementSnapshot,
+    options: RequestOptions = {},
+  ): Promise<StatementSnapshotFinished> {
+    return withCallerAbort(async () => {
+      const { metadata, chunks } = manifest.result_set;
+      const rows: StatementResultSet["rows"] = [];
+      for (const [index, chunk] of chunks.entries()) {
+        options.signal?.throwIfAborted();
+        const url = this.resourceUrl(["statements", statementId, "chunks", String(index)]);
+        const { value: rawChunk, status } = await this.requestJsonWithStatus(url, {
+          method: "GET",
+          signal: options.signal,
+        });
+        if (!isStatementChunkPayload(rawChunk, chunk.num_rows, metadata.fields.length)) {
+          throw new ScopeDBError("Unexpected", "statement chunk response has an invalid body", {
+            httpStatus: status,
+          });
+        }
+        for (const row of rawChunk.rows) rows.push(row);
+      }
+      return { ...manifest, result_set: { metadata, format: "json" as const, rows } };
+    }, options.signal);
   }
 
   /** @internal Transport used by StatementHandle.cancel(). */
   async cancelStatement(
     statementId: string,
     options: RequestOptions = {},
-  ): Promise<StatementSnapshot> {
+  ): Promise<StatementCancelResult> {
     const url = this.resourceUrl(["statements", statementId, "cancel"]);
-    url.searchParams.set("format", "json");
-    return expectResponse(
-      await this.requestJson(url, {
-        method: "POST",
-        signal: options.signal,
-      }),
-      isStatementSnapshot,
+    const { value: raw, status } = await this.requestJsonWithStatus(url, {
+      method: "POST",
+      signal: options.signal,
+    });
+    const validated = expectResponse(
+      raw,
+      (value): value is StatementCancelResult =>
+        isRecord(value) && typeof value["statement_id"] === "string" &&
+        value["statement_id"].length > 0 &&
+        (value["status"] === "cancelled" || value["status"] === "finished" ||
+          value["status"] === "failed"),
       "statement cancellation response",
     );
+    if (canonicalStatementId(validated.statement_id) !== canonicalStatementId(statementId)) {
+      throw new ScopeDBError("Unexpected", "statement response ID does not match the handle", {
+        httpStatus: status,
+      });
+    }
+    return { statement_id: validated.statement_id, status: validated.status };
   }
 
   private async requestJson<T>(
     path: string | URL,
     init: RequestInit,
   ): Promise<T> {
+    return (await this.requestJsonWithStatus<T>(path, init)).value;
+  }
+
+  private async requestJsonWithStatus<T>(
+    path: string | URL,
+    init: RequestInit,
+  ): Promise<{ value: T; status: number }> {
     return withCallerAbort(async () => {
       const prepared = await this.prepareJsonRequest(init);
       init.signal?.throwIfAborted();
@@ -443,7 +512,7 @@ export class Client {
       if (!response.ok) {
         throw await responseToError(response);
       }
-      return parseJsonResponse<T>(response);
+      return { value: await parseJsonResponse<T>(response), status: response.status };
     }, init.signal);
   }
 
@@ -458,13 +527,9 @@ export class Client {
         "JSON request body must be a string before compression",
       );
     }
-    const { body, uncompressedBytes } = await gzipJsonRequestBody(init.body);
+    const body = await gzipJsonRequestBody(init.body);
     const headers = new Headers(init.headers);
     headers.set("Content-Encoding", "gzip");
-    headers.set(
-      "X-ScopeDB-Uncompressed-Content-Length",
-      String(uncompressedBytes),
-    );
     return { ...init, body, headers };
   }
 
@@ -578,8 +643,6 @@ export class Client {
         {
           message: error.message,
           status: "ambiguous",
-          row_errors: [],
-          row_errors_truncated: false,
         },
         error.message,
         errorOptions,
@@ -618,7 +681,15 @@ export class Client {
 
     const url = path instanceof URL ? path : this.makeUrl(path);
 
-    return { url, init: { ...init, cache: init.cache ?? "no-store", headers } };
+    return {
+      url,
+      init: {
+        ...init,
+        cache: init.cache ?? "no-store",
+        redirect: init.redirect ?? "manual",
+        headers,
+      },
+    };
   }
 
   private async sendRequest(url: URL, init: RequestInit): Promise<Response> {
@@ -676,18 +747,12 @@ async function withCallerAbort<T>(
   }
 }
 
-async function gzipJsonRequestBody(
-  body: string,
-): Promise<{ body: ArrayBuffer; uncompressedBytes: number }> {
+async function gzipJsonRequestBody(body: string): Promise<ArrayBuffer> {
   try {
-    const uncompressed = new Blob([body]);
-    const compressed = uncompressed
+    const compressed = new Blob([body])
       .stream()
       .pipeThrough(new CompressionStream("gzip"));
-    return {
-      body: await new Response(compressed).arrayBuffer(),
-      uncompressedBytes: uncompressed.size,
-    };
+    return await new Response(compressed).arrayBuffer();
   } catch (cause) {
     throw new ScopeDBError(
       "Unexpected",
@@ -737,7 +802,7 @@ async function decodeHttpError(response: Response, append = false): Promise<{ er
   const { code, details, retryable: serverRetryable } = parsed ?? {};
   const message = parsed?.message ?? (body || response.statusText || `HTTP ${response.status}`);
   const valid = validHttpStatus &&
-    (!parsed?.modern || (parsed.message !== undefined && code !== undefined &&
+    (parsed === undefined || (parsed.message !== undefined && code !== undefined &&
       validHttpErrorCode(code, response.status))) &&
     (!append || (parsed?.raw !== undefined && code !== undefined &&
       (parsed.raw["retryable"] == null || typeof parsed.raw["retryable"] === "boolean")));
@@ -751,15 +816,9 @@ async function decodeHttpError(response: Response, append = false): Promise<{ er
 
   let error: ScopeDBError;
   if (append) {
-    const legacy = parsed?.raw && !parsed.modern
-      ? asAppendRowsErrorPayload(parsed.raw, message)
-      : undefined;
     error = new AppendRowsError({
       message,
-      status: valid && response.status < 500 && (parsed?.modern || legacy?.status === "failed")
-        ? "failed" : "ambiguous",
-      row_errors: legacy?.row_errors ?? [],
-      row_errors_truncated: legacy?.row_errors_truncated ?? false,
+      status: valid && response.status < 500 ? "failed" : "ambiguous",
     }, message, metadata);
   } else {
     error = new ScopeDBError("Unexpected", message, metadata);
@@ -799,7 +858,6 @@ function responseMetadata(response: Response): {
 }
 
 interface ParsedErrorPayload {
-  modern: boolean;
   message?: string;
   code?: string;
   details?: unknown;
@@ -809,50 +867,17 @@ interface ParsedErrorPayload {
 }
 
 function parseErrorPayload(value: unknown): ParsedErrorPayload | undefined {
-  if (!isRecord(value)) return undefined;
-  const modern = "error" in value;
-  if (!modern && typeof value["message"] !== "string") return undefined;
+  if (!isRecord(value) || !("error" in value)) return undefined;
 
-  const nested = modern ? value["error"] : value;
+  const nested = value["error"];
   const raw = isRecord(nested) && !Array.isArray(nested) ? nested : undefined;
   return {
-    modern,
     message: typeof raw?.["message"] === "string" ? raw["message"] : undefined,
     code: typeof raw?.["code"] === "string" && raw["code"].length > 0 ? raw["code"] : undefined,
     details: raw?.["details"],
     requestId: typeof value["request_id"] === "string" ? value["request_id"] : undefined,
     retryable: typeof raw?.["retryable"] === "boolean" ? raw["retryable"] : undefined,
     raw,
-  };
-}
-
-function asAppendRowsErrorPayload(
-  value: Record<string, unknown>,
-  message: string,
-): AppendRowsErrorPayload | undefined {
-  const details = value["details"];
-  if (!isRecord(details)) return undefined;
-  const outcome = details["status"];
-  if (outcome !== "rejected" && outcome !== "unknown") {
-    return undefined;
-  }
-
-  const rowErrors = details["row_errors"];
-  if (rowErrors !== undefined && !isAppendRowErrors(rowErrors)) {
-    return undefined;
-  }
-  const rowErrorsTruncated = details["row_errors_truncated"];
-  if (
-    rowErrorsTruncated !== undefined && typeof rowErrorsTruncated !== "boolean"
-  ) {
-    return undefined;
-  }
-
-  return {
-    message,
-    status: outcome === "rejected" ? "failed" : "ambiguous",
-    row_errors: rowErrors ?? [],
-    row_errors_truncated: rowErrorsTruncated ?? false,
   };
 }
 
@@ -871,15 +896,6 @@ function parseRetryAfter(value: string | null): { retryAfterMs?: number } {
   return {};
 }
 
-function isAppendRowErrors(value: unknown): value is AppendRowError[] {
-  return Array.isArray(value) && value.every((row) =>
-    isRecord(row) &&
-    typeof row["row_index"] === "number" &&
-    typeof row["column"] === "string" &&
-    typeof row["message"] === "string"
-  );
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
@@ -895,16 +911,14 @@ function expectResponse<T>(
   return value;
 }
 
-function isStatementSnapshot(value: unknown): value is StatementSnapshot {
-  if (
-    !isRecord(value) ||
-    typeof value["statement_id"] !== "string" || value["statement_id"].length === 0 ||
-    typeof value["created_at"] !== "string" ||
-    !isStatementProgress(value["progress"])
-  ) {
-    return false;
-  }
+function isStatementEnvelope(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) &&
+    typeof value["statement_id"] === "string" && value["statement_id"].length > 0 &&
+    typeof value["created_at"] === "string" && isStatementProgress(value["progress"]);
+}
 
+function isStatementSnapshot(value: unknown): value is StatementSnapshot {
+  if (!isStatementEnvelope(value)) return false;
   switch (value["status"]) {
     case "pending":
     case "running":
@@ -949,24 +963,52 @@ function isStatementProgress(value: unknown): boolean {
 }
 
 function isStatementResultSet(value: unknown): value is StatementResultSet {
+  return isRecord(value) &&
+    (value["delivery"] === undefined || value["delivery"] === "inline") &&
+    (value["chunks"] === undefined || value["chunks"] === null) &&
+    value["format"] === "json" && isResultSetMetadata(value["metadata"]) &&
+    isStatementChunkPayload(value, value["metadata"].num_rows, value["metadata"].fields.length);
+}
+
+function isResultSetMetadata(value: unknown): value is ResultSetMetadata {
+  return isRecord(value) && isNonnegativeSafeInteger(value["num_rows"]) &&
+    Array.isArray(value["fields"]) && value["fields"].every(isFieldSchemaPayload);
+}
+
+function isNonnegativeSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isChunkedStatementSnapshot(value: unknown): value is ChunkedStatementSnapshot {
+  if (!isStatementEnvelope(value) || value["status"] !== "finished") return false;
+  const result = value["result_set"];
+  // Tolerating `rows: null` is defensive only (matching the Rust SDK's
+  // `Option` decoding): the kernel omits `rows` for chunked results, so an
+  // explicit null never occurs in practice.
   if (
-    !isRecord(value) ||
-    value["format"] !== "json" ||
-    !isRecord(value["metadata"]) ||
-    !Array.isArray(value["metadata"]["fields"]) ||
-    !value["metadata"]["fields"].every(isFieldSchemaPayload) ||
-    !Number.isSafeInteger(value["metadata"]["num_rows"]) ||
-    (value["metadata"]["num_rows"] as number) < 0 ||
-    !Array.isArray(value["rows"])
-  ) {
-    return false;
+    !isRecord(result) || result["delivery"] !== "chunked" || result["format"] !== "json" ||
+    (result["rows"] !== undefined && result["rows"] !== null) ||
+    !isResultSetMetadata(result["metadata"]) ||
+    !Array.isArray(result["chunks"])
+  ) return false;
+  let total = 0;
+  for (const chunk of result["chunks"]) {
+    if (!isRecord(chunk) || !isNonnegativeSafeInteger(chunk["num_rows"]) ||
+      !isNonnegativeSafeInteger(chunk["uncompressed_bytes"])) return false;
+    total += chunk["num_rows"];
   }
-  const fields = value["metadata"]["fields"];
-  const rows = value["rows"];
-  return rows.length === value["metadata"]["num_rows"] &&
-    rows.every((row) =>
+  return total === result["metadata"].num_rows;
+}
+
+function isStatementChunkPayload(
+  value: unknown,
+  expectedRows: number,
+  expectedWidth: number,
+): value is Pick<StatementResultSet, "rows"> {
+  return isRecord(value) && Array.isArray(value["rows"]) &&
+    value["rows"].length === expectedRows && value["rows"].every((row) =>
       Array.isArray(row) &&
-      row.length === fields.length &&
+      row.length === expectedWidth &&
       row.every((cell) => cell === null || typeof cell === "string")
     );
 }
@@ -1002,11 +1044,12 @@ function isAppendRowsResult(
 // Known HTTP codes must agree with the status; unknown codes remain forward compatible.
 function validHttpErrorCode(code: string, status: number): boolean {
   const expected: Record<string, number> = {
-    bad_request: 400, not_found: 404, method_not_allowed: 405,
-    request_timeout: 408, conflict: 409, precondition_failed: 412,
-    too_many_requests: 429, internal_server_error: 500, service_unavailable: 503,
+    bad_request: 400, unauthorized: 401, forbidden: 403, not_found: 404,
+    method_not_allowed: 405, request_timeout: 408, conflict: 409,
+    precondition_failed: 412, too_many_requests: 429,
+    internal_server_error: 500, service_unavailable: 503,
   };
-  if (["statement_timeout", "invalid_request", "unauthorized", "payload_too_large",
+  if (["statement_timeout", "invalid_request", "payload_too_large",
     "timeout", "unavailable", "internal_error"].includes(code)) return false;
   return !Object.hasOwn(expected, code) || expected[code] === status;
 }

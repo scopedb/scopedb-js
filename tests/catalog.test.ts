@@ -128,9 +128,11 @@ describe("Catalog and Table.catalog()", () => {
         { ETag: '"v2"' },
       ),
       jsonResponse(412, {
-        code: "precondition_failed",
-        message: "changed",
-        details: { expected: "v1" },
+        error: {
+          code: "precondition_failed",
+          message: "changed",
+          details: { expected: "v1" },
+        },
       }),
     ]);
     const resource = new Client("https://example.com/base", {
@@ -237,6 +239,7 @@ describe("Catalog and Table.catalog()", () => {
       { name: "events", storage: null },
       ...[
         "english", "", 123, [], { unknown: true },
+        "log",
         { patterns: ["a"], extra: true }, { patterns: "a" }, { patterns: [1] },
       ].map(tableWithAnalyzer),
     ]) {
@@ -250,7 +253,6 @@ describe("Catalog and Table.catalog()", () => {
   for (const [name, analyzer, defaultAnalyzer] of [
     ["null", null, true],
     ["empty object", {}, true],
-    ["legacy log", "log", true],
     ["empty patterns", { patterns: [] }, false],
     ["custom patterns", { patterns: ["[A-Za-z0-9_]+", "req-[0-9]+"] }, false],
   ] as const) {
@@ -265,7 +267,6 @@ describe("Catalog and Table.catalog()", () => {
       ]);
       const resource = new Client("https://example.com", { fetch: fn }).table("events").catalog();
       const snapshot = await resource.get();
-      // JavaScript callers may still supply legacy analyzer values.
       const mutation = await resource.apply(input as CatalogTable);
       assert.deepEqual(input, original);
       assert.equal(calls[1]!.init?.method, "PUT");
@@ -361,6 +362,20 @@ describe("Catalog and Table.catalog()", () => {
     }
 
     // Coded catalog failures across write, read, and dry-run preview
+    const rateLimited = new Client("https://example.com", {
+      fetch: async () =>
+        Response.json(
+          { error: { code: "too_many_requests", message: "busy" } },
+          { status: 429 },
+        ),
+    }).table("events").catalog();
+    await assert.rejects(rateLimited.apply({ name: "events" }), (error: unknown) => {
+      assert.ok(error instanceof ScopeDBError);
+      assert.equal(error.catalogOutcome, "rejected");
+      assert.equal(error.retryable, true);
+      assert.equal(error.isTransient, true);
+      return true;
+    });
     for (const [status, code, outcome] of [
       [412, "precondition_failed", "rejected"],
       [408, "request_timeout", "unknown"],

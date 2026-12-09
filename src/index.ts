@@ -38,14 +38,15 @@ export type {
 export { AppendRowsError, ScopeDBError } from "./errors.js";
 export type {
   CatalogMutationOutcome,
+  DiagnosticAnnotation,
   ErrorKind,
   ErrorStatus,
   ScopeDBErrorOptions,
+  StatementTimeoutDetails,
   WriteErrorDetails,
   WriteErrorReason,
 } from "./errors.js";
 export type {
-  AppendRowError,
   AppendRowsErrorPayload,
   AppendRowsResult,
   AppendOutcome,
@@ -53,6 +54,8 @@ export type {
   StatementErrorDetails,
   StatementEstimatedProgress,
   StatementProgress,
+  StatementCancelResult,
+  StatementCancelStatus,
   StatementSnapshot,
   StatementSnapshotCancelled,
   StatementSnapshotFailed,
