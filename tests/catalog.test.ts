@@ -19,6 +19,82 @@ import { describe, it } from "node:test";
 import { type CatalogTable, Client, ScopeDBError } from "../src/index.js";
 import { jsonResponse, makeFetchStub, requestBodyText } from "./helpers.js";
 
+describe("Table.stats()", () => {
+  it("reads counters for default and escaped table locations", async () => {
+    const stats = { num_rows: 7, compressed_bytes: 83, uncompressed_bytes: Number.MAX_SAFE_INTEGER };
+    const { fn, calls } = makeFetchStub([
+      jsonResponse(200, stats),
+      jsonResponse(200, { num_rows: null, compressed_bytes: 83, uncompressed_bytes: null }),
+      jsonResponse(200, { num_rows: null, compressed_bytes: null, uncompressed_bytes: null }),
+    ]);
+    const client = new Client("https://example.com/base", { apiKey: "test", fetch: fn });
+    const table = client.table("events");
+    assert.deepEqual(await table.stats(), stats);
+    const custom = client.table("events#1", { database: "data/warehouse", schema: "app logs" });
+    assert.deepEqual(await custom.stats(), { num_rows: 0, compressed_bytes: 83, uncompressed_bytes: 0 });
+    assert.deepEqual(await table.stats(), { num_rows: 0, compressed_bytes: 0, uncompressed_bytes: 0 });
+    assert.equal(
+      calls[0]!.url,
+      "https://example.com/base/v1/catalog/databases/scopedb/schemas/public/tables/events/stats",
+    );
+    assert.equal(
+      calls[1]!.url,
+      "https://example.com/base/v1/catalog/databases/data%2Fwarehouse/schemas/app%20logs/tables/events%231/stats",
+    );
+    assert.equal(calls[0]!.init?.method, "GET");
+    assert.equal(new Headers(calls[0]!.init?.headers).get("authorization"), "Bearer test");
+  });
+
+  it("preserves HTTP errors and honors caller cancellation", async () => {
+    const failures = [[403, "forbidden"], [404, "not_found"]] as const;
+    const { fn, calls } = makeFetchStub(failures.map(([status, code]) => jsonResponse(status, {
+      error: { code, message: "cannot read stats" }, request_id: "stats-read",
+    })));
+    const table = new Client("https://example.com", { fetch: fn }).table("events");
+    const reason = new Error("cancelled");
+    await assert.rejects(table.stats({ signal: AbortSignal.abort(reason) }), (error) => error === reason);
+    assert.equal(calls.length, 0);
+    for (const [status, code] of failures) {
+      await assert.rejects(table.stats(), (error) => {
+        assert.ok(error instanceof ScopeDBError);
+        assert.equal(error.httpStatus, status);
+        assert.equal(error.code, code);
+        assert.equal(error.requestId, "stats-read");
+        return true;
+      });
+    }
+  });
+
+  it("rejects malformed bodies and unexpected success statuses", async () => {
+    const stats = { num_rows: 1, compressed_bytes: 2, uncompressed_bytes: 3 };
+    const headers = { "x-request-id": "stats-read" };
+    const malformed = [
+      null, [], "stats",
+      { num_rows: 1, compressed_bytes: 2 },
+      { ...stats, num_rows: -1 },
+      { ...stats, compressed_bytes: "2" },
+      { ...stats, uncompressed_bytes: 1.5 },
+      { ...stats, num_rows: Number.MAX_SAFE_INTEGER + 1 },
+    ];
+    const responses = [
+      new Response("{", { headers }),
+      ...malformed.map((body) => jsonResponse(200, body, headers)),
+      jsonResponse(201, stats, headers),
+    ];
+    const { fn } = makeFetchStub(responses);
+    const table = new Client("https://example.com", { fetch: fn }).table("events");
+    for (const response of responses) {
+      await assert.rejects(table.stats(), (error) => {
+        assert.ok(error instanceof ScopeDBError);
+        assert.equal(error.kind, "CatalogFailed");
+        assert.equal(error.httpStatus, response.status);
+        assert.equal(error.requestId, "stats-read");
+        return true;
+      });
+    }
+  });
+});
+
 function tableWithAnalyzer(analyzer: unknown) {
   return {
     name: "events",

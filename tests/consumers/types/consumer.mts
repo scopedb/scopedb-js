@@ -20,6 +20,7 @@ import {
   type AppendRowsResult,
   type CatalogColumnIndex,
   type CatalogSearchAnalyzer,
+  type TableStats,
 } from "scopedb";
 
 // The same caller must type-check with Node globals alone and with Web globals alone.
@@ -52,6 +53,8 @@ const rows = await client.query("SELECT 1 AS ready", {
 JSON.stringify(rows.toObjects({ integerMode: "string" }));
 
 const table = client.table("events");
+const stats = await table.stats({ signal: AbortSignal.timeout(1_000) });
+stats satisfies TableStats;
 const stream = table.appendStream().strictEncoding(true).build();
 await stream.send({ id: 9007199254740993n });
 const written = await stream.shutdown();

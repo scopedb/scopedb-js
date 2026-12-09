@@ -37,7 +37,9 @@ import type {
 import {
   Catalog,
   type CatalogOptions,
+  decodeTableStats,
   normalizeCatalogDefinition,
+  type TableStats,
   validateCatalogResponse,
 } from "./catalog.js";
 import type { ResultSet } from "./result.js";
@@ -51,6 +53,7 @@ import {
   writeTimeoutConfig,
 } from "./stream-internals.js";
 import { Table, type TableOptions } from "./table.js";
+import { SDK_VERSION } from "./version.js";
 
 export interface RequestOptions {
   signal?: AbortSignal;
@@ -144,16 +147,40 @@ export class Client {
 
   catalog(): Catalog {
     return Catalog.create((method, path, definition, options) =>
-      this.catalogRequest(method, path, definition, options)
+      this.catalogRequest(method, path, definition, options, (value, response) => {
+        const etag = response.headers.get("etag");
+        if (!isRecord(value) || !etag) {
+          throw new Error("invalid catalog response or missing ETag");
+        }
+        validateCatalogResponse(value, path, method);
+        return { body: value, version: etag };
+      })
     );
   }
 
-  private async catalogRequest(
+  /** @internal */
+  async tableStats(
+    database: string,
+    schema: string,
+    table: string,
+    options: RequestOptions,
+  ): Promise<TableStats> {
+    return this.catalogRequest(
+      "GET",
+      ["databases", database, "schemas", schema, "tables", table, "stats"],
+      undefined,
+      options,
+      decodeTableStats,
+    );
+  }
+
+  private async catalogRequest<T>(
     method: string,
     path: string[],
     definition: unknown,
     options: CatalogOptions,
-  ): Promise<{ body: Record<string, unknown>; version: string }> {
+    decode: (value: unknown, response: Response) => T,
+  ): Promise<T> {
     const url = this.resourceUrl(["catalog", ...path]);
     if (options.dryRun) url.searchParams.set("dry_run", "true");
     if (options.allowDestructive) {
@@ -219,12 +246,7 @@ export class Client {
             throw failure;
           }
           const value: unknown = await response.json();
-          const etag = response.headers.get("etag");
-          if (!isRecord(value) || !etag) {
-            throw new Error("invalid catalog response or missing ETag");
-          }
-          validateCatalogResponse(value, path, method);
-          return { body: value, version: etag };
+          return decode(value, response);
         })(),
         aborted,
       ]);
@@ -623,12 +645,12 @@ export class Client {
   ): { url: URL; init: RequestInit } {
     const headers = new Headers(this.defaultHeaders);
     headers.set("Accept", "application/json");
-    headers.set("X-ScopeDB-Client", "scopedb-js");
     if (init.body !== undefined) {
       headers.set("Content-Type", "application/json");
     }
     const providedHeaders = new Headers(init.headers);
     providedHeaders.forEach((value, key) => headers.set(key, value));
+    headers.set("X-ScopeDB-Client", `scopedb-js/${SDK_VERSION}`);
 
     const url = path instanceof URL ? path : this.makeUrl(path);
 
