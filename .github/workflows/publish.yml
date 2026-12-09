@@ -45,7 +45,8 @@ jobs:
             echo "::error::Tag ${GITHUB_REF_NAME} does not match package.json version ${pkg_version}."
             exit 1
           fi
-          if ! grep -Eq "^## ${GITHUB_REF_NAME} \([0-9]{4}-[0-9]{2}-[0-9]{2}\)$" CHANGELOG.md; then
+          escaped_tag="${GITHUB_REF_NAME//./\\.}"
+          if ! grep -Eq "^## ${escaped_tag} \([0-9]{4}-[0-9]{2}-[0-9]{2}\)$" CHANGELOG.md; then
             echo "::error::Missing dated changelog entry for ${GITHUB_REF_NAME}."
             exit 1
           fi
@@ -58,4 +59,3 @@ jobs:
         run: npm install --global npm@latest
       - name: Publish to npm
         run: npm publish --provenance --access public --registry=https://registry.npmjs.org
-
