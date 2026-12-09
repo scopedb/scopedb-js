@@ -17,12 +17,12 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-// Dated blocks up to and including this version predate the structural
-// rules and stay exempt; Unreleased and every newer dated block are checked.
+// Dated blocks up to and including this version predate the structural rules and stay exempt;
+// Unreleased and every newer dated block are checked.
 const HISTORICAL_CUTOFF: readonly [number, number, number] = [0, 2, 0];
 const SECTION_ORDER = ["Breaking Changes", "New Features", "Bug Fixes", "Improvements"] as const;
 
@@ -66,7 +66,7 @@ function fenceRun(trimmed: string): { ch: string; len: number; rest: string } | 
 function visibleLines(text: string): string[] {
   const lines: string[] = [];
   let fence: { ch: string; len: number } | undefined;
-  for (const line of text.split("\n")) {
+  for (const line of text.split(/\r?\n/)) {
     const marker = fenceRun(line.trimStart());
     if (!fence) {
       if (marker) {
@@ -94,7 +94,7 @@ function stripInlineCode(line: string): string {
     while (rest[start + run] === "`") run++;
     const marker = "`".repeat(run);
     const end = rest.indexOf(marker, start + run);
-    if (end < 0) return result;
+    if (end < 0) return result + rest.slice(start + run);
     rest = rest.slice(end + run);
   }
 }
@@ -124,10 +124,10 @@ function inlineDestinations(line: string): string[] {
       rest = rest.slice(end + 1);
       continue;
     }
-    const match = /^([^)\s]*)/.exec(rest);
-    if (!match) return destinations;
-    destinations.push(match[1]!);
-    rest = rest.slice(match[0]!.length);
+    const end = rest.search(/[)\s]/);
+    if (end < 0) return destinations;
+    destinations.push(rest.slice(0, end));
+    rest = rest.slice(end);
   }
 }
 
@@ -259,7 +259,12 @@ function checkLinks(block: Block, root: string, selfContent: string, definitions
       }
       continue;
     }
-    const target = join(root, path);
+    const target = resolve(root, path);
+    const rel = relative(resolve(root), target);
+    if (rel.startsWith(".." + sep) || rel === ".." || rel.startsWith("/")) {
+      violations.push(`CHANGELOG.md: broken relative link \`${dest}\``);
+      continue;
+    }
     if (!existsSync(target) || !statSync(target).isFile()) {
       violations.push(`CHANGELOG.md: broken relative link \`${dest}\``);
       continue;
@@ -315,7 +320,6 @@ function fixture(changelog: string, migrations: Record<string, string> = {}): { 
 
 describe("CHANGELOG structure and migration links", () => {
   it("passes on the repository tree", () => {
-    // Compiled tests live in dist-test/tests/, two levels below the root.
     const root = fileURLToPath(new URL("../../", import.meta.url));
     const content = readFileSync(join(root, "CHANGELOG.md"), "utf8");
     assert.deepEqual(checkChangelog(content, root), []);
@@ -337,19 +341,72 @@ describe("CHANGELOG structure and migration links", () => {
     }
   });
 
-  it("reports Unreleased order, empty section, and dash bullets in newer blocks", () => {
+  it("reports Unreleased order and dash bullets", () => {
     const changelog = [
       "## Unreleased", "", "### Improvements", "", "- Dash bullet.", "",
-      "### Bug Fixes", "", "## v0.7.0 (2026-02-01)", "", "### Bug Fixes", "",
+      "### Bug Fixes", "", "* Fix.", "",
     ].join("\n");
     const { root, cleanup } = fixture(changelog);
     try {
       const joined = checkChangelog(changelog, root).join("\n");
       assert.match(joined, /out of order/);
       assert.match(joined, /uses `-` list items/);
-      assert.match(joined, /is empty/);
     } finally {
       cleanup();
+    }
+  });
+
+  it("reports empty sections in newer dated blocks", () => {
+    const changelog = [
+      "## Unreleased", "", "## v0.7.0 (2026-02-01)", "", "### Bug Fixes", "",
+    ].join("\n");
+    const { root, cleanup } = fixture(changelog);
+    try {
+      const violations = checkChangelog(changelog, root);
+      assert.ok(
+        violations.some((v) => v.includes("`## v0.7.0 (2026-02-01)` subsection `Bug Fixes` is empty")),
+        violations.join("\n"),
+      );
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("reports traversal links, unclosed backtick remainders, and unclosed destinations", () => {
+    const traversal = [
+      "## Unreleased", "", "### Bug Fixes", "",
+      "* See [outside](docs/../../CHANGELOG.md).", "",
+    ].join("\n");
+    const first = fixture(traversal);
+    try {
+      assert.match(checkChangelog(traversal, first.root).join("\n"), /broken relative link/);
+    } finally {
+      first.cleanup();
+    }
+
+    const unclosedCode = [
+      "## Unreleased", "", "### Bug Fixes", "",
+      "* Sample `unclosed code and [missing](docs/migration-9.9.md).", "",
+    ].join("\n");
+    const second = fixture(unclosedCode);
+    try {
+      assert.match(checkChangelog(unclosedCode, second.root).join("\n"), /broken relative link/);
+    } finally {
+      second.cleanup();
+    }
+
+    const unclosedDest = [
+      "## Unreleased", "", "### Breaking Changes", "",
+      "* Change the thing. See [guide](docs/migration-0.7.md.", "",
+    ].join("\n");
+    const third = fixture(unclosedDest, { "migration-0.7.md": "" });
+    try {
+      assert.match(
+        checkChangelog(unclosedDest, third.root).join("\n"),
+        /no relative link to a migration guide/,
+      );
+    } finally {
+      third.cleanup();
     }
   });
 

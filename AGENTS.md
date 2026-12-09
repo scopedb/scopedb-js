@@ -19,7 +19,7 @@
 
 ## Releases
 
-Open a release PR that updates `package.json` and moves the `Unreleased` changelog entries under `## vX.Y.Z (YYYY-MM-DD)`. Use `*` bullets and order sections as Breaking Changes, New Features, Bug Fixes, and Improvements. Describe user-observable changes against the latest release, including migration guidance; omit internal tests, refactors, documentation, and CI work. `pnpm test` enforces the Unreleased and post-v0.2.0 changelog structure, link targets, and migration links (see `tests/changelog.test.ts`); fix violations in the change that introduces them.
+Open a release PR that updates `package.json` and moves the `Unreleased` changelog entries under `## vX.Y.Z (YYYY-MM-DD)`. Describe user-observable changes against the latest release, including migration guidance; omit internal tests, refactors, documentation, and CI work. `pnpm test` enforces the changelog structure, link targets, and migration links for Unreleased and post-v0.2.0 blocks (see `tests/changelog.test.ts`); fix violations in the change that introduces them.
 
 Before tagging, run `pnpm install --frozen-lockfile`, `pnpm test`, `pnpm run check`, `pnpm run smoke:runtime`, `pnpm run smoke:frameworks`, and `pnpm pack --dry-run`. Generated build directories and tarballs are not committed.
 
