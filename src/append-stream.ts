@@ -1442,9 +1442,6 @@ function ambiguousError(cause: ScopeDBError): AppendRowsError {
   const payload = {
     message: cause.message,
     status: "ambiguous" as const,
-    row_errors: cause instanceof AppendRowsError ? [...cause.rowErrors] : [],
-    row_errors_truncated: cause instanceof AppendRowsError &&
-      cause.rowErrorsTruncated,
   };
   const ErrorClass = cause instanceof AppendRetryExhaustedError
     ? AppendRetryExhaustedError
@@ -1471,8 +1468,6 @@ function retryExhaustedError(
     {
       message: cause.message,
       status: cause.outcome,
-      row_errors: [...cause.rowErrors],
-      row_errors_truncated: cause.rowErrorsTruncated,
     },
     "append stream batch exhausted retry budget",
     {
@@ -1499,8 +1494,6 @@ function rowCountMismatchError(
     {
       message: "append response row count does not match the request",
       status: "ambiguous",
-      row_errors: [],
-      row_errors_truncated: false,
     },
     `append response reported ${actual} inserted rows for a ${expected}-row request`,
   ).setPersistent();

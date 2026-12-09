@@ -25,18 +25,21 @@ All runnable examples read connection settings from environment variables. Write
 | `SCOPEDB_SCHEMA`   | `public`                | Target schema name                       |
 | `SCOPEDB_TABLE`    | Required for writes     | Target table name                        |
 
-Create a disposable table before running the write examples:
+Create a disposable table with `scope catalog apply` or `client.catalog().table(...).apply(...)` before running the write examples:
 
-```sql
-CREATE TABLE public.sdk_example_events (
-  id int,
-  event_id string,
-  occurred_at timestamp,
-  name string,
-  path string,
-  status int,
-  attributes object
-);
+```json
+{
+  "name": "sdk_example_events",
+  "columns": [
+    { "name": "id", "data_type": "int" },
+    { "name": "event_id", "data_type": "string" },
+    { "name": "occurred_at", "data_type": "timestamp" },
+    { "name": "name", "data_type": "string" },
+    { "name": "path", "data_type": "string" },
+    { "name": "status", "data_type": "int" },
+    { "name": "attributes", "data_type": "object" }
+  ]
+}
 ```
 
 ```sh

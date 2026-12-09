@@ -154,15 +154,32 @@ describe("Client error mapping", () => {
     assert.equal(requests, 2);
   });
 
-  it("discards empty error codes from modern and legacy envelopes", async () => {
+  it("discards empty error codes and ignores legacy unwrapped envelopes", async () => {
     const empty = { code: "", message: "empty code" };
-    for (const body of [{ error: empty }, empty]) {
+    for (const body of [{ error: empty }, { code: "bad_request", message: "legacy" }]) {
       const { fn } = makeFetchStub([jsonResponse(400, body)]);
       const client = new Client("https://example.com", { fetch: fn });
       await assert.rejects(client.statementHandle("stmt-1").refresh(), (error) => {
         assert.ok(error instanceof ScopeDBError);
         assert.equal(error.httpStatus, 400);
         assert.equal(error.code, undefined);
+        return true;
+      });
+    }
+  });
+
+  it("accepts 401 unauthorized and 403 forbidden modern error envelopes", async () => {
+    for (const [status, code] of [[401, "unauthorized"], [403, "forbidden"]] as const) {
+      const { fn } = makeFetchStub([
+        jsonResponse(status, { error: { code, message: `${code} error` } }),
+      ]);
+      const client = new Client("https://example.com", { fetch: fn });
+      await assert.rejects(client.statementHandle("stmt-1").refresh(), (err) => {
+        assert.ok(err instanceof ScopeDBError);
+        assert.equal(err.httpStatus, status);
+        assert.equal(err.code, code);
+        assert.equal(err.context().has("response"), false);
+        assert.equal(err.retryable, false);
         return true;
       });
     }

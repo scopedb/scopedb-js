@@ -15,9 +15,8 @@
  */
 
 import type {
-  AppendRowError,
-  AppendRowsErrorPayload,
   AppendOutcome,
+  AppendRowsErrorPayload,
   StatementErrorDetails,
 } from "./protocol.js";
 
@@ -200,8 +199,6 @@ export class ScopeDBError extends Error {
  */
 export class AppendRowsError extends ScopeDBError {
   readonly outcome: AppendRowsErrorPayload["status"];
-  readonly rowErrors: readonly AppendRowError[];
-  readonly rowErrorsTruncated: boolean;
 
   constructor(
     payload: AppendRowsErrorPayload,
@@ -211,8 +208,6 @@ export class AppendRowsError extends ScopeDBError {
     super("AppendRowsFailed", message, options);
     this.name = "AppendRowsError";
     this.outcome = payload.status;
-    this.rowErrors = payload.row_errors;
-    this.rowErrorsTruncated = payload.row_errors_truncated;
   }
 }
 

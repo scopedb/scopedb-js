@@ -45,7 +45,6 @@ export type {
   WriteErrorReason,
 } from "./errors.js";
 export type {
-  AppendRowError,
   AppendRowsErrorPayload,
   AppendRowsResult,
   AppendOutcome,
@@ -53,6 +52,8 @@ export type {
   StatementErrorDetails,
   StatementEstimatedProgress,
   StatementProgress,
+  StatementCancelResult,
+  StatementCancelStatus,
   StatementSnapshot,
   StatementSnapshotCancelled,
   StatementSnapshotFailed,

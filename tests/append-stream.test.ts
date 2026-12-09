@@ -38,22 +38,25 @@ function appendOk(numRows = 1): Response {
 }
 
 function appendRejected(status = 429): Response {
+  const code = status === 429
+    ? "too_many_requests"
+    : status === 408
+    ? "request_timeout"
+    : "bad_request";
   return jsonResponse(status, {
-    message: "append is temporarily unavailable",
-    code: "ingest_failure",
-    details: {
-      status: "rejected",
-      row_errors: [],
-      row_errors_truncated: false,
+    error: {
+      code,
+      message: "append is temporarily unavailable",
     },
   });
 }
 
 function appendUnknown(): Response {
   return jsonResponse(503, {
-    message: "append commit outcome is unknown",
-    code: "ingest_failure",
-    details: { status: "unknown", row_errors: [], row_errors_truncated: false },
+    error: {
+      code: "service_unavailable",
+      message: "append commit outcome is unknown",
+    },
   });
 }
 
@@ -498,7 +501,7 @@ describe("AppendStream retry safety", () => {
   it("cancels another batch's retry delay when the stream becomes fatal", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
     t.mock.method(performance, "now", () => Date.now());
-    const { table, calls } = makeTable([appendRejected(), appendRejected(422)]);
+    const { table, calls } = makeTable([appendRejected(), appendRejected(400)]);
     const stream = table.appendStream()
       .targetBatchBytes(1)
       .maxConcurrentBatches(2)
@@ -1460,18 +1463,19 @@ describe("AppendStream cancellation and wire classification", () => {
       );
     }
 
-    // Sticky ambiguous outcome after a subsequent permanent 422 rejection
+    // Sticky ambiguous outcome after a subsequent permanent 400 rejection
     let stickyCalls = 0;
     const stickyStream = new Client("http://localhost:8080", {
       fetch: async () =>
         ++stickyCalls === 1
           ? appendUnknown()
           : jsonResponse(
-            422,
+            400,
             {
-              message: "failure",
-              code: "ingest_failure",
-              details: { status: "rejected", row_errors: [], row_errors_truncated: false },
+              error: {
+                code: "bad_request",
+                message: "failure",
+              },
             },
             { "X-Request-Id": "last-request" },
           ),
@@ -1485,7 +1489,7 @@ describe("AppendStream cancellation and wire classification", () => {
     await assert.rejects(stickyStream.shutdown(), (e: unknown) => {
       assert.ok(e instanceof AppendRowsError);
       assert.equal(e.outcome, "ambiguous");
-      assert.equal(e.httpStatus, 422);
+      assert.equal(e.httpStatus, 400);
       assert.equal(e.requestId, "last-request");
       return true;
     });
@@ -1500,9 +1504,10 @@ describe("AppendStream cancellation and wire classification", () => {
         return jsonResponse(
           429,
           {
-            message: "rate limited",
-            code: "ingest_failure",
-            details: { status: "rejected", row_errors: [], row_errors_truncated: false },
+            error: {
+              code: "too_many_requests",
+              message: "rate limited",
+            },
           },
           { "Retry-After": "10" },
         );

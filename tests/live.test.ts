@@ -96,7 +96,7 @@ test(
       );
 
       const late = client.statementHandle(handle.statementId);
-      assert.equal((await late.cancel()).status, "finished");
+      assert.deepEqual(await late.cancel(), { statement_id: handle.statementId, status: "finished" });
       assert.equal((await late.wait()).toObjects().length, 2);
 
       await assert.rejects(

@@ -229,7 +229,7 @@ export function decodeTableStats(value: unknown, response: Response): TableStats
 }
 
 function isDefaultAnalyzer(value: unknown): boolean {
-  return value === null || value === "log" ||
+  return value === null ||
     (isPlainObject(value) && Object.keys(value).length === 0);
 }
 
