@@ -43,7 +43,6 @@ import {
 import type { ResultSet } from "./result.js";
 import { canonicalStatementId, isDataType } from "./protocol.js";
 import { Statement, StatementHandle } from "./statement.js";
-import type { WaitOptions } from "./statement.js";
 import {
   byteLength,
   MAX_APPEND_BODY_BYTES,
@@ -139,7 +138,7 @@ export class Client {
    *   console.log(row);
    * }
    */
-  async query(scopeql: string, options: WaitOptions = {}): Promise<ResultSet> {
+  async query(scopeql: string, options: RequestOptions = {}): Promise<ResultSet> {
     return this.statement(scopeql).execute(options);
   }
 

@@ -16,6 +16,7 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { Client, ScopeDBError } from "../src/index.js";
 import { Deferred } from "../src/stream-internals.js";
 import {
@@ -29,8 +30,6 @@ import {
   pendingStatus,
   runningStatus,
 } from "./helpers.js";
-
-const noDelay = { initialDelayMs: 0, maxDelayMs: 0 };
 
 describe("Statement result delivery", () => {
   const inline = {
@@ -79,7 +78,7 @@ describe("Statement result delivery", () => {
         assert.deepEqual(await handle.cancel(), { statement_id: "stmt-1", status: "finished" });
         assert.equal(calls.length, 1);
       }
-      assert.deepEqual((await handle.wait(noDelay)).toObjects(), [
+      assert.deepEqual((await handle.wait()).toObjects(), [
         { value: "one" }, { value: null }, { value: "three" },
       ]);
       assert.deepEqual(handle.snapshot(), finished);
@@ -430,7 +429,7 @@ describe("StatementHandle.wait and cancel", () => {
     const client = new Client("http://localhost:8080", { fetch: fn });
     const handle = client.statementHandle("stmt-1");
 
-    const rs = await handle.wait(noDelay);
+    const rs = await handle.wait();
 
     assert.equal(calls.length, 3);
     assert.equal(rs.numRows(), 1);
@@ -450,7 +449,7 @@ describe("StatementHandle.wait and cancel", () => {
     const client = new Client("http://localhost:8080", { fetch: fn });
 
     await assert.rejects(
-      () => client.statementHandle("stmt-1").wait(noDelay),
+      () => client.statementHandle("stmt-1").wait(),
       (err: unknown) => {
         assert.ok(err instanceof ScopeDBError);
         assert.equal(err.kind, "StatementFailed");
@@ -460,7 +459,7 @@ describe("StatementHandle.wait and cancel", () => {
       },
     );
     await assert.rejects(
-      () => client.statementHandle("stmt-2").wait(noDelay),
+      () => client.statementHandle("stmt-2").wait(),
       (err: unknown) => {
         assert.ok(err instanceof ScopeDBError);
         assert.equal(err.kind, "StatementCancelled");
@@ -500,7 +499,7 @@ describe("StatementHandle.wait and cancel", () => {
     const handle = client.statementHandle("stmt-1");
 
     await assert.rejects(
-      () => handle.wait(noDelay),
+      () => handle.wait(),
       (error: unknown) => {
         assert.ok(error instanceof ScopeDBError);
         assert.match(error.message, /statement response has an invalid body/);
@@ -620,7 +619,7 @@ describe("StatementHandle.wait and cancel", () => {
         },
       });
       const handle = client.statementHandle("stmt-1");
-      const waiting = handle.wait({ initialDelayMs: 2_000, maxDelayMs: 2_000 });
+      const waiting = handle.wait();
       await started.promise;
       await handle.cancel();
       response.resolve(outcome === "HTTP 503"
@@ -742,7 +741,7 @@ describe("Statement recovery and cancellation signals", () => {
         },
       });
       let statementId: string | undefined;
-      await assert.rejects(client.query("SELECT 1", noDelay), (error) => {
+      await assert.rejects(client.query("SELECT 1"), (error) => {
         assert.ok(error instanceof ScopeDBError);
         assert.equal(error.statementId, "stmt-1");
         assert.equal(error.retryable, false);
@@ -763,7 +762,7 @@ describe("Statement recovery and cancellation signals", () => {
       });
       assert.deepEqual(methods, ["POST", "GET"]);
       assert.ok(statementId);
-      const result = await client.statementHandle(statementId).wait(noDelay);
+      const result = await client.statementHandle(statementId).wait();
       assert.equal(result.numRows(), 0);
       assert.deepEqual(methods, ["POST", "GET", "GET"]);
     });
@@ -802,7 +801,7 @@ describe("Statement recovery and cancellation signals", () => {
       jsonResponse(503, { error: { code: "service_unavailable", message: "draining" } }),
     ]);
     const client = new Client("https://example.com", { fetch: fn });
-    await assert.rejects(client.statement("SELECT 1").execute(noDelay), (error) => {
+    await assert.rejects(client.statement("SELECT 1").execute(), (error) => {
       assert.ok(error instanceof ScopeDBError);
       assert.equal(error.statementId, "server-id");
       return true;
@@ -927,6 +926,41 @@ describe("Statement recovery and cancellation signals", () => {
       assert.match(err.message, /HTTP 200 for pending/);
       return true;
     });
+  });
+
+  it("skips client sleep after server long-polls and enforces a minimum interval on fast replies", async (t) => {
+    let now = 1_000;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.mock.method(performance, "now", () => now);
+    const pollDurations = [1_000, 30, 0, 0];
+    let attempt = 0;
+    const client = new Client("https://example.com", {
+      fetch: async () => {
+        const current = attempt++;
+        now += pollDurations[current]!;
+        if (current < 3) return jsonResponse(200, runningStatus());
+        return jsonResponse(200, finishedStatus(emptyResultSet()));
+      },
+    });
+    const waiting = client.statementHandle("stmt-1").wait();
+    // Poll 0 takes 1000ms (server long-poll) -> immediately issues poll 1.
+    // Poll 1 takes 30ms -> sleeps remaining 70ms before poll 2.
+    await nextTurn();
+    assert.equal(attempt, 2);
+    t.mock.timers.tick(69);
+    await nextTurn();
+    assert.equal(attempt, 2);
+    t.mock.timers.tick(1);
+    await nextTurn();
+    // Poll 2 takes 0ms -> sleeps full 100ms before poll 3.
+    assert.equal(attempt, 3);
+    t.mock.timers.tick(99);
+    await nextTurn();
+    assert.equal(attempt, 3);
+    t.mock.timers.tick(1);
+    const result = await waiting;
+    assert.equal(result.numRows(), 0);
+    assert.equal(attempt, 4);
   });
 });
 

@@ -66,7 +66,6 @@ export type {
 export { FieldSchema, ResultSet, Schema } from "./result.js";
 export type { IntegerMode, ResultOptions, Value } from "./result.js";
 export { Statement, StatementHandle } from "./statement.js";
-export type { WaitOptions } from "./statement.js";
 export { Table } from "./table.js";
 export type { TableOptions } from "./table.js";
 
