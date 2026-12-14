@@ -19,18 +19,9 @@ import { ScopeDBError } from "./errors.js";
 import type { ChunkedStatementSnapshot, StatementCancelResult, StatementSnapshot } from "./protocol.js";
 import { canonicalStatementId, statementIsTerminated } from "./protocol.js";
 import { ResultSet } from "./result.js";
-import {
-  MAX_TIMER_MS,
-  nonnegativeIntegerConfig,
-  sleep,
-} from "./stream-internals.js";
+import { sleep } from "./stream-internals.js";
 
-export interface WaitOptions extends RequestOptions {
-  /** Initial polling delay in milliseconds; doubles up to maxDelayMs. Defaults to 5. */
-  initialDelayMs?: number;
-  /** Maximum polling delay in milliseconds. Defaults to 1,000. */
-  maxDelayMs?: number;
-}
+const MIN_POLL_INTERVAL_MS = 100;
 
 export class Statement {
   private maxElapsedSeconds?: number;
@@ -65,7 +56,7 @@ export class Statement {
     return StatementHandle.create(this.client, snapshot.statement_id, snapshot);
   }
 
-  async execute(options: WaitOptions = {}): Promise<ResultSet> {
+  async execute(options: RequestOptions = {}): Promise<ResultSet> {
     const handle = await this.submit(options);
     try {
       return await handle.wait(options);
@@ -147,22 +138,12 @@ export class StatementHandle {
   }
 
   /** Waits for a terminal result. Aborting stops local waiting; use cancel() to request server cancellation. */
-  async wait(options: WaitOptions = {}): Promise<ResultSet> {
+  async wait(options: RequestOptions = {}): Promise<ResultSet> {
     try {
-      let delayMs = nonnegativeIntegerConfig(
-        "initialDelayMs",
-        options.initialDelayMs ?? 5,
-        MAX_TIMER_MS,
-      );
-      const maxDelayMs = nonnegativeIntegerConfig(
-        "maxDelayMs",
-        options.maxDelayMs ?? 1_000,
-        MAX_TIMER_MS,
-      );
-      delayMs = Math.min(delayMs, maxDelayMs);
       for (;;) {
         options.signal?.throwIfAborted();
         this.throwIfCancelled(this.currentSnapshot);
+        const startedAt = performance.now();
         let snapshot: StatementSnapshot;
         try {
           snapshot = await this.refresh(options);
@@ -186,9 +167,12 @@ export class StatementHandle {
               `statement ${this.statementId} is cancelled`,
             );
           case "pending":
-          case "running":
-            await sleep(delayMs, options.signal);
-            delayMs = Math.min(delayMs * 2, maxDelayMs);
+          case "running": {
+            const elapsedMs = Math.max(0, performance.now() - startedAt);
+            const sleepMs = Math.ceil(MIN_POLL_INTERVAL_MS - elapsedMs);
+            if (sleepMs > 0) await sleep(sleepMs, options.signal);
+            break;
+          }
         }
       }
     } catch (cause) {
