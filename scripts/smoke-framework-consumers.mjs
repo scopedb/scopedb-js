@@ -71,7 +71,7 @@ try {
   );
   await run("npm", [
     "install", "--no-package-lock", "--no-audit", "--no-fund", "--no-save", "--include=dev",
-    join(temporaryRoot, packed[0].filename),
+    join(temporaryRoot, Object.values(packed)[0].filename),
   ]);
   assert.equal((await lstat(join(consumerRoot, "node_modules/scopedb"))).isSymbolicLink(), false);
   const dist = join(consumerRoot, "node_modules/scopedb/dist");
