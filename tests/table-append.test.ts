@@ -286,7 +286,6 @@ describe("Table.append — request and response contracts", () => {
         error: {
           code: "request_timeout",
           message: "admission timed out",
-          retryable: true,
         },
       }),
       jsonResponse(422, {

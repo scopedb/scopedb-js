@@ -7,6 +7,13 @@ All significant changes to the ScopeDB JavaScript SDK are documented in this fil
 ### Breaking Changes
 
 * Remove `WaitOptions` (`initialDelayMs` and `maxDelayMs`) from `Client.query()`, `Statement.execute()`, and `StatementHandle.wait()`, which now accept `RequestOptions`; `StatementHandle.wait()` re-polls immediately after server long-polls while enforcing a 100 ms minimum interval on fast responses. See [Upgrade from 0.6 to 0.7](docs/migration-0.7.md#remove-polling-delay-options).
+* Remove `serverRetryable` from `ScopeDBError` and its options. See [Check retry safety](docs/migration-0.7.md#check-retry-safety).
+
+### Bug Fixes
+
+* Classify HTTP 413 `payload_too_large` as a rejected append. Reduce the batch size before resubmitting.
+* Accept empty Catalog documents in snapshots and change responses when the server omits `databases`.
+* Classify interrupted Catalog reads and preview timeouts as retryable. Report Catalog HTTP failures as `CatalogFailed`.
 
 ## v0.6.0 (2026-12-09)
 

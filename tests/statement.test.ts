@@ -661,7 +661,6 @@ describe("Statement recovery and cancellation signals", () => {
   for (const [status, body, retryable] of [
     [429, { error: { code: "too_many_requests", message: "busy" } }, true],
     [429, { error: { code: "future_refusal", message: "busy" } }, true],
-    [429, { error: { code: "too_many_requests", message: "busy", retryable: false } }, false],
     [429, { error: { code: "", message: "busy" } }, false],
     [429, { code: "", message: "busy" }, false],
     [429, { error: { message: "missing code" } }, false],
@@ -671,11 +670,11 @@ describe("Statement recovery and cancellation signals", () => {
     [429, { error: { code: "internal_server_error", message: "inconsistent" } }, false],
     [429, { error: { code: "unavailable", message: "inconsistent" } }, false],
     [429, { error: { code: "too_many_requests" } }, false],
-    [408, { error: { code: "request_timeout", message: "slow body", retryable: true } }, false],
+    [408, { error: { code: "request_timeout", message: "slow body" } }, false],
     [408, { message: "slow body" }, false],
     [503, { error: { code: "service_unavailable", message: "draining" } }, false],
-    [503, { code: "unavailable", message: "draining", retryable: true }, false],
-    [400, { error: { code: "bad_request", message: "bad sql", retryable: true } }, false],
+    [503, { code: "unavailable", message: "draining" }, false],
+    [400, { error: { code: "bad_request", message: "bad sql" } }, false],
   ] as const) {
     it(`classifies submission retryability through submit and query for ${status} ${JSON.stringify(body)}`, async () => {
       const { fn, calls } = makeFetchStub([jsonResponse(status, body), jsonResponse(status, body)]);
@@ -730,7 +729,6 @@ describe("Statement recovery and cancellation signals", () => {
                 error: {
                   code: "service_unavailable",
                   message: "temporarily unavailable",
-                  retryable: true,
                   details: { phase: "read" },
                 },
               },
@@ -754,7 +752,6 @@ describe("Statement recovery and cancellation signals", () => {
           assert.equal(error.httpStatus, 503);
           assert.equal(error.requestId, "poll-request");
           assert.equal(error.retryAfterMs, 2_000);
-          assert.equal(error.serverRetryable, true);
           assert.deepEqual(error.details, { phase: "read" });
         }
         statementId = error.statementId;

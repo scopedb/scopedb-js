@@ -1009,7 +1009,7 @@ export class AppendStream<Policy extends AppendFailurePolicy = "stop"> {
   }
 
   private isRetryable(error: AppendRowsError): boolean {
-    if (error.writeDetails !== undefined || error.serverRetryable === false) {
+    if (error.writeDetails !== undefined) {
       return false;
     }
     if (error.outcome === "failed") return error.isTemporary();
@@ -1448,7 +1448,6 @@ function ambiguousError(cause: ScopeDBError): AppendRowsError {
     : AppendRowsError;
   const error = new ErrorClass(payload, cause.message, {
     cause,
-    serverRetryable: cause.serverRetryable,
     code: cause.code,
     details: cause.details,
     httpStatus: cause.httpStatus,
@@ -1473,7 +1472,6 @@ function retryExhaustedError(
     {
       cause,
       code: cause.code,
-      serverRetryable: cause.serverRetryable,
       details: cause.details,
       httpStatus: cause.httpStatus,
       requestId: cause.requestId,

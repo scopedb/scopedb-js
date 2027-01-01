@@ -1419,15 +1419,15 @@ describe("AppendStream cancellation and wire classification", () => {
   it("classifies wire error envelopes, sticky ambiguous retries, and delivery budgets", async () => {
     const cases = [
       { name: "modern rate limit", status: 429, body: { error: { code: "too_many_requests", message: "busy" } }, outcome: "failed", retry: true },
-      { name: "explicit refusal", status: 429, body: { error: { code: "too_many_requests", message: "busy", retryable: false } }, outcome: "failed", retry: false },
-      { name: "HTTP timeout", status: 408, body: { error: { code: "request_timeout", message: "late", retryable: true } }, outcome: "failed", retry: false },
+      { name: "payload too large", status: 413, body: { error: { code: "payload_too_large", message: "request body exceeds maximum allowed size", details: { status: "rejected", dimension: "bytes" } } }, outcome: "failed", retry: false },
+      { name: "mismatched payload code", status: 429, body: { error: { code: "payload_too_large", message: "wrong status" } }, outcome: "ambiguous", retry: false },
+      { name: "HTTP timeout", status: 408, body: { error: { code: "request_timeout", message: "late" } }, outcome: "failed", retry: false },
       { name: "server error", status: 503, body: { error: { code: "service_unavailable", message: "busy", details: { status: "rejected" } } }, outcome: "ambiguous", retry: false },
       { name: "future code", status: 409, body: { error: { code: "future_conflict", message: "conflict" } }, outcome: "failed", retry: false },
       { name: "mismatched code", status: 429, body: { error: { code: "bad_request", message: "bad" } }, outcome: "ambiguous", retry: false },
       { name: "statement code", status: 400, body: { error: { code: "invalid_request", message: "bad" } }, outcome: "ambiguous", retry: false },
       { name: "missing code", status: 429, body: { error: { message: "busy" } }, outcome: "ambiguous", retry: false },
       { name: "null message", status: 429, body: { error: { code: "too_many_requests", message: null } }, outcome: "ambiguous", retry: false },
-      { name: "invalid retry hint", status: 429, body: { error: { code: "too_many_requests", message: "busy", retryable: "true" } }, outcome: "ambiguous", retry: false },
       { name: "legacy 5xx rejection", status: 503, body: { code: "ingest_failure", message: "busy", details: { status: "rejected" } }, outcome: "ambiguous", retry: false },
       { name: "legacy missing outcome", status: 429, body: { code: "ingest_failure", message: "busy" }, outcome: "ambiguous", retry: false },
     ] as const;

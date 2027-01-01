@@ -106,11 +106,11 @@ describe("Client configuration and transport", () => {
 });
 
 describe("Client error mapping", () => {
-  it("maps 4xx to permanent and 429/5xx to temporary ScopeDBError", async () => {
+  it("treats a missing statement as permanent and valid 429 and 503 errors as temporary", async () => {
     const { fn } = makeFetchStub([
       jsonResponse(404, { message: "not found" }),
-      jsonResponse(429, { message: "rate limited" }),
-      jsonResponse(503, { message: "service unavailable" }),
+      jsonResponse(429, { error: { code: "too_many_requests", message: "rate limited" } }),
+      jsonResponse(503, { error: { code: "service_unavailable", message: "busy" } }),
     ]);
     const client = new Client("http://localhost:8080", { fetch: fn });
 
@@ -204,7 +204,7 @@ describe("Client error mapping", () => {
   it("preserves nested server errors and response metadata", async () => {
     const response = new Response(
       JSON.stringify({
-        error: { message: "capacity is unavailable", retryable: false },
+        error: { code: "service_unavailable", message: "capacity is unavailable" },
         request_id: "request-from-body",
       }),
       {
@@ -226,7 +226,7 @@ describe("Client error mapping", () => {
         assert.equal(err.message, "capacity is unavailable");
         assert.equal(err.httpStatus, 503);
         assert.equal(err.requestId, "request-from-body");
-        assert.equal(err.retryable, false);
+        assert.equal(err.retryable, true);
         assert.equal(err.retryAfterMs, 2_000);
         return true;
       },

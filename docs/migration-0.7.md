@@ -13,3 +13,7 @@ Update your dependency with `npm install scopedb@0.7`, then follow the sections 
 | `import type { WaitOptions } from "scopedb"`                         | `import type { RequestOptions } from "scopedb"`  |
 | `handle.wait({ initialDelayMs: 50, maxDelayMs: 1_000, signal })`     | `handle.wait({ signal })`                        |
 | `client.query("SELECT 1", { initialDelayMs: 50, signal })`           | `client.query("SELECT 1", { signal })`           |
+
+## Check retry safety
+
+Replace checks of `error.serverRetryable` with `error.retryable` and honor `error.retryAfterMs` before retrying. Check `error.outcome` for appends and `error.catalogOutcome` for catalog mutations before replaying a write.
