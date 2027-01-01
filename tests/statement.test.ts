@@ -115,14 +115,15 @@ describe("Statement result delivery", () => {
     assert.equal(calls.length, 1);
   });
 
-  for (const status of [503, 404]) {
+  for (const [status, code] of [[503, "service_unavailable"], [404, "not_found"]] as const) {
     it(`restarts chunk fetching after HTTP ${status}`, async () => {
       const { fn, calls } = makeFetchStub([
-        jsonResponse(200, manifest), jsonResponse(200, chunk0), jsonResponse(status, { message: "unavailable" }),
+        jsonResponse(200, manifest), jsonResponse(200, chunk0),
+        jsonResponse(status, { error: { code, message: "chunk unavailable" } }),
         jsonResponse(200, chunk0), jsonResponse(200, chunk1),
       ]);
       const handle = await new Client(endpoint, { fetch: fn }).statement("SELECT value").submit();
-      await assert.rejects(handle.wait(), { httpStatus: status, statementId: "stmt-1" });
+      await assert.rejects(handle.wait(), { httpStatus: status, statementId: "stmt-1", retryable: status === 503 });
       assert.equal(handle.snapshot(), undefined);
       assert.deepEqual(await handle.refresh(), finished);
       assert.deepEqual(calls.slice(1).map(({ url }) => new URL(url).pathname),
@@ -131,7 +132,10 @@ describe("Statement result delivery", () => {
   }
 
   it("marks a temporary chunk error persistent after execute admits the statement", async () => {
-    const { fn } = makeFetchStub([jsonResponse(200, manifest), jsonResponse(503, { message: "unavailable" })]);
+    const { fn } = makeFetchStub([
+      jsonResponse(200, manifest),
+      jsonResponse(503, { error: { code: "service_unavailable", message: "busy" } }),
+    ]);
     const statement = new Client(endpoint, { fetch: fn }).statement("SELECT value");
     await assert.rejects(statement.execute(), (error) => {
       assert.ok(error instanceof ScopeDBError);

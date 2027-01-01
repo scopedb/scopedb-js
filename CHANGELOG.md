@@ -14,6 +14,7 @@ All significant changes to the ScopeDB JavaScript SDK are documented in this fil
 * Classify HTTP 413 `payload_too_large` as a rejected append. Reduce the batch size before resubmitting.
 * Accept empty Catalog documents in snapshots and change responses when the server omits `databases`.
 * Classify interrupted Catalog reads and preview timeouts as retryable. Report Catalog HTTP failures as `CatalogFailed`.
+* Mark statement reads and cancellation as non-retryable when the HTTP error response is malformed.
 
 ## v0.6.0 (2026-12-09)
 
