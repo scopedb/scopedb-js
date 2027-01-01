@@ -132,7 +132,13 @@ describe("Client error mapping", () => {
       })),
     });
     await assert.rejects(client.statementHandle("stmt-1").refresh(), { retryable: true, statementId: "stmt-1" });
-    await assert.rejects(client.statement("SELECT 1").submit(), { retryable: false });
+    await assert.rejects(client.statement("SELECT 1").submit(), (error) => {
+      assert.ok(error instanceof ScopeDBError);
+      assert.equal(error.code, "statement_submission_outcome_unknown");
+      assert.ok(error.isPersistent());
+      assert.equal(error.retryable, false);
+      return true;
+    });
   });
 
   it("falls back to plain text on non-JSON error bodies and wraps transport errors", async () => {

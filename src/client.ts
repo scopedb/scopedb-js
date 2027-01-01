@@ -377,7 +377,7 @@ export class Client {
       // A transport failure or a gateway response cannot prove
       // that submission was rejected. Replaying a mutating statement may run it twice.
       if (
-        (status === undefined && cause.isTemporary()) ||
+        (status !== 429 && cause.isTemporary()) ||
         (status !== undefined && status >= 500) || status === 408 ||
         (status === 429 && (cause.code === undefined || cause.context().has("response")))
       ) {
@@ -391,7 +391,6 @@ export class Client {
           details: cause.details,
         });
       }
-      if (status !== 429 && cause.isTemporary()) cause.setPermanent();
       throw cause;
     }
   }

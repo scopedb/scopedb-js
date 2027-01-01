@@ -627,7 +627,7 @@ describe("StatementHandle.wait and cancel", () => {
       await started.promise;
       await handle.cancel();
       response.resolve(outcome === "HTTP 503"
-        ? jsonResponse(503, { message: "unavailable" })
+        ? jsonResponse(503, { error: { code: "service_unavailable", message: "unavailable" } })
         : jsonResponse(200, outcome === "pending" ? pendingStatus() : runningStatus()));
       await assert.rejects(waiting, { name: "ScopeDBError", kind: "StatementCancelled", statementId: "stmt-1" });
       assert.equal(handle.snapshot(), undefined);

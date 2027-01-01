@@ -15,6 +15,7 @@ All significant changes to the ScopeDB JavaScript SDK are documented in this fil
 * Accept empty Catalog documents in snapshots and change responses when the server omits `databases`.
 * Classify interrupted Catalog reads and preview timeouts as retryable. Report Catalog HTTP failures as `CatalogFailed`.
 * Mark statement reads and cancellation as non-retryable when the HTTP error response is malformed.
+* Report `statement_submission_outcome_unknown` when the connection drops while reading a statement submission response.
 
 ## v0.6.0 (2026-12-09)
 
