@@ -315,9 +315,6 @@ function definition(value: unknown, kind: string, name?: string): void {
   optional("comment", (value) => value === null || string(value));
   switch (kind) {
     case "catalog":
-      if (!Array.isArray(object["databases"])) {
-        throw new Error("invalid catalog.databases");
-      }
       children("databases");
       break;
     case "databases":

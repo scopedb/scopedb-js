@@ -189,7 +189,6 @@ export class Client {
       ? undefined
       : JSON.stringify(normalizeCatalogDefinition(definition, path));
     options.signal?.throwIfAborted();
-    // ScopeDB 0.6 Catalog handlers decode JSON directly without request decompression.
     const prepared = this.prepareRequest(url, { method, headers, body });
     const mutation = method !== "GET";
     const writing = mutation && !options.dryRun;
@@ -219,6 +218,7 @@ export class Client {
     });
     let response: Response | undefined;
     let failure: ScopeDBError | undefined;
+    let received = false;
     try {
       return await Promise.race([
         (async () => {
@@ -226,26 +226,13 @@ export class Client {
             ...prepared.init,
             signal: controller.signal,
           });
+          const text = await response.text();
+          received = true;
           if (!response.ok) {
-            const { error, valid } = await decodeHttpError(response);
-            failure = error;
-            if (writing) {
-              const rejected = valid && response.status >= 400 && response.status < 500 &&
-                response.status !== 408 && failure.code !== undefined;
-              const retryableWrite = rejected && response.status === 429 &&
-                failure.serverRetryable !== false;
-              failure = new ScopeDBError("CatalogFailed", failure.message, {
-                ...failure,
-                cause: failure,
-                catalogOutcome: rejected ? "rejected" : "unknown",
-                status: retryableWrite ? "temporary" : rejected ? "permanent" : "persistent",
-              });
-              for (const [key, value] of error.context()) failure.withContext(key, value);
-            }
+            failure = decodeHttpError(response, text, writing ? "catalogWrite" : "catalogRead");
             throw failure;
           }
-          const value: unknown = await response.json();
-          return decode(value, response);
+          return decode(JSON.parse(text), response);
         })(),
         aborted,
       ]);
@@ -255,7 +242,7 @@ export class Client {
         "CatalogFailed",
         writing
           ? "catalog commit outcome is unknown"
-          : "failed to read catalog",
+          : options.dryRun ? "failed to preview catalog change" : "failed to read catalog",
         {
           cause,
           catalogOutcome: writing ? "unknown" : undefined,
@@ -266,9 +253,7 @@ export class Client {
             : undefined,
           status: writing
             ? "persistent"
-            : cause instanceof ScopeDBError
-            ? cause.status()
-            : "permanent",
+            : received || options.signal?.aborted ? "permanent" : "temporary",
           ...(response === undefined ? {} : responseMetadata(response)),
         },
       );
@@ -362,7 +347,7 @@ export class Client {
   ): Promise<StatementSubmission> {
     const url = this.resourceUrl(["statements"]);
     try {
-      const { value: raw, status } = await this.requestJsonWithStatus<unknown>(url, {
+      const { value: raw, status } = await this.requestJson(url, {
         method: "POST",
         body: JSON.stringify(request),
         signal: options.signal,
@@ -392,7 +377,7 @@ export class Client {
       // A transport failure or a gateway response cannot prove
       // that submission was rejected. Replaying a mutating statement may run it twice.
       if (
-        (status === undefined && cause.isTemporary()) ||
+        (status !== 429 && cause.isTemporary()) ||
         (status !== undefined && status >= 500) || status === 408 ||
         (status === 429 && (cause.code === undefined || cause.context().has("response")))
       ) {
@@ -403,11 +388,9 @@ export class Client {
           httpStatus: cause.httpStatus,
           requestId: cause.requestId,
           retryAfterMs: cause.retryAfterMs,
-          serverRetryable: cause.serverRetryable,
           details: cause.details,
         });
       }
-      if (status !== 429 && cause.isTemporary()) cause.setPermanent();
       throw cause;
     }
   }
@@ -418,7 +401,7 @@ export class Client {
     options: RequestOptions = {},
   ): Promise<StatementSnapshot> {
     const url = this.resourceUrl(["statements", statementId]);
-    const { value: raw, status } = await this.requestJsonWithStatus(url, {
+    const { value: raw, status } = await this.requestJson(url, {
       method: "GET",
       signal: options.signal,
     });
@@ -451,7 +434,7 @@ export class Client {
       for (const [index, chunk] of chunks.entries()) {
         options.signal?.throwIfAborted();
         const url = this.resourceUrl(["statements", statementId, "chunks", String(index)]);
-        const { value: rawChunk, status } = await this.requestJsonWithStatus(url, {
+        const { value: rawChunk, status } = await this.requestJson(url, {
           method: "GET",
           signal: options.signal,
         });
@@ -472,7 +455,7 @@ export class Client {
     options: RequestOptions = {},
   ): Promise<StatementCancelResult> {
     const url = this.resourceUrl(["statements", statementId, "cancel"]);
-    const { value: raw, status } = await this.requestJsonWithStatus(url, {
+    const { value: raw, status } = await this.requestJson(url, {
       method: "POST",
       signal: options.signal,
     });
@@ -493,25 +476,19 @@ export class Client {
     return { statement_id: validated.statement_id, status: validated.status };
   }
 
-  private async requestJson<T>(
+  private async requestJson(
     path: string | URL,
     init: RequestInit,
-  ): Promise<T> {
-    return (await this.requestJsonWithStatus<T>(path, init)).value;
-  }
-
-  private async requestJsonWithStatus<T>(
-    path: string | URL,
-    init: RequestInit,
-  ): Promise<{ value: T; status: number }> {
+  ): Promise<{ value: unknown; status: number }> {
     return withCallerAbort(async () => {
       const prepared = await this.prepareJsonRequest(init);
       init.signal?.throwIfAborted();
       const response = await this.request(path, prepared);
+      const body = await readResponseText(response);
       if (!response.ok) {
-        throw await responseToError(response);
+        throw decodeHttpError(response, body, "statement");
       }
-      return { value: await parseJsonResponse<T>(response), status: response.status };
+      return { value: parseJsonResponse(response, body), status: response.status };
     }, init.signal);
   }
 
@@ -598,14 +575,15 @@ export class Client {
             ...prepared.init,
             signal: controller.signal,
           });
-          if (!response.ok) {
-            responseFailure = await responseToError(response, true);
-            throw responseFailure;
-          }
-          if (response.status !== 200) {
+          if (response.ok && response.status !== 200) {
             throw new ScopeDBError("Unexpected", "append response must have HTTP status 200");
           }
-          return decode(await parseJsonResponse<unknown>(response));
+          const body = await readResponseText(response);
+          if (!response.ok) {
+            responseFailure = decodeHttpError(response, body, "append");
+            throw responseFailure;
+          }
+          return decode(parseJsonResponse(response, body));
         })(),
         aborted,
       ]);
@@ -631,7 +609,6 @@ export class Client {
       const errorOptions = {
         cause: error,
         code: error.code,
-        serverRetryable: error.serverRetryable,
         details: error.details,
         httpStatus: error.httpStatus ?? metadata?.httpStatus,
         requestId: error.requestId ?? metadata?.requestId,
@@ -769,72 +746,67 @@ function normalizeEndpoint(endpoint: string | URL): URL {
   return url;
 }
 
-async function responseToError(response: Response, append = false): Promise<ScopeDBError> {
-  return (await decodeHttpError(response, append)).error;
-}
-
-async function decodeHttpError(response: Response, append = false): Promise<{ error: ScopeDBError; valid: boolean }> {
-  const retryableByStatus = response.status === 408 ||
-    response.status === 429 ||
-    response.status >= 500;
-  const validHttpStatus = response.status >= 400 && response.status < 600;
-  let body: string;
+async function readResponseText(response: Response): Promise<string> {
   try {
-    body = await response.text();
+    return await response.text();
   } catch (cause) {
-    const error = new ScopeDBError("Unexpected", "failed to read response body", {
+    throw new ScopeDBError("Unexpected", "failed to read response body", {
       cause,
       ...responseMetadata(response),
-      status: !append && validHttpStatus && retryableByStatus ? "temporary" : "permanent",
+      status: "temporary",
     });
-    const valid = !append && validHttpStatus;
-    if (!valid) error.withContext("response", "inconsistent HTTP status and error code");
-    return { error, valid };
   }
+}
 
+function decodeHttpError(
+  response: Response,
+  body: string,
+  operation: "catalogRead" | "catalogWrite" | "statement" | "append",
+): ScopeDBError {
   let parsed: ParsedErrorPayload | undefined;
   try {
     parsed = parseErrorPayload(JSON.parse(body));
   } catch {
     // Fall back to the raw response body.
   }
-  const { code, details, retryable: serverRetryable } = parsed ?? {};
+  const { code, details } = parsed ?? {};
   const message = parsed?.message ?? (body || response.statusText || `HTTP ${response.status}`);
-  const valid = validHttpStatus &&
-    (parsed === undefined || (parsed.message !== undefined && code !== undefined &&
-      validHttpErrorCode(code, response.status))) &&
-    (!append || (parsed?.raw !== undefined && code !== undefined &&
-      (parsed.raw["retryable"] == null || typeof parsed.raw["retryable"] === "boolean")));
+  const status = response.status;
+  const valid = status >= 400 && status < 600 && parsed?.message !== undefined &&
+    code !== undefined && validHttpErrorCode(code, status);
+  const writing = operation === "append" || operation === "catalogWrite";
+  const rejected = valid && status < 500 && (operation === "append" || status !== 408);
+  const transient = valid && (status === 408 || status === 429 || status >= 500);
   const metadata = {
     code,
     details,
-    serverRetryable,
     ...responseMetadata(response),
     ...(parsed?.requestId === undefined ? {} : { requestId: parsed.requestId }),
   };
 
   let error: ScopeDBError;
-  if (append) {
+  if (operation === "append") {
     error = new AppendRowsError({
       message,
-      status: valid && response.status < 500 ? "failed" : "ambiguous",
+      status: rejected ? "failed" : "ambiguous",
     }, message, metadata);
-  } else {
+  } else if (operation === "statement") {
     error = new ScopeDBError("Unexpected", message, metadata);
+  } else {
+    error = new ScopeDBError("CatalogFailed", message, {
+      ...metadata,
+      catalogOutcome: writing ? (rejected ? "rejected" : "unknown") : undefined,
+    });
   }
   if (!valid) error.withContext("response", "inconsistent HTTP status and error code");
-  if (error instanceof AppendRowsError && error.outcome === "ambiguous") {
-    error.setPersistent();
-  } else if (append ? response.status === 429 && serverRetryable !== false
-    : valid && (serverRetryable ?? retryableByStatus)) {
-    error.setTemporary();
-  }
-  return { error, valid };
+  if (writing && !rejected) return error.setPersistent();
+  if (transient && (!writing || status === 429)) return error.setTemporary();
+  return error;
 }
 
-async function parseJsonResponse<T>(response: Response): Promise<T> {
+function parseJsonResponse(response: Response, body: string): unknown {
   try {
-    return (await response.json()) as T;
+    return JSON.parse(body);
   } catch (cause) {
     throw new ScopeDBError("Unexpected", "failed to parse response body", {
       cause,
@@ -861,8 +833,6 @@ interface ParsedErrorPayload {
   code?: string;
   details?: unknown;
   requestId?: string;
-  retryable?: boolean;
-  raw?: Record<string, unknown>;
 }
 
 function parseErrorPayload(value: unknown): ParsedErrorPayload | undefined {
@@ -875,8 +845,6 @@ function parseErrorPayload(value: unknown): ParsedErrorPayload | undefined {
     code: typeof raw?.["code"] === "string" && raw["code"].length > 0 ? raw["code"] : undefined,
     details: raw?.["details"],
     requestId: typeof value["request_id"] === "string" ? value["request_id"] : undefined,
-    retryable: typeof raw?.["retryable"] === "boolean" ? raw["retryable"] : undefined,
-    raw,
   };
 }
 
@@ -1045,10 +1013,9 @@ function validHttpErrorCode(code: string, status: number): boolean {
   const expected: Record<string, number> = {
     bad_request: 400, unauthorized: 401, forbidden: 403, not_found: 404,
     method_not_allowed: 405, request_timeout: 408, conflict: 409,
-    precondition_failed: 412, too_many_requests: 429,
+    precondition_failed: 412, payload_too_large: 413, too_many_requests: 429,
     internal_server_error: 500, service_unavailable: 503,
   };
-  if (["statement_timeout", "invalid_request", "payload_too_large",
-    "timeout", "unavailable", "internal_error"].includes(code)) return false;
+  if (["statement_timeout", "invalid_request", "timeout", "unavailable", "internal_error"].includes(code)) return false;
   return !Object.hasOwn(expected, code) || expected[code] === status;
 }

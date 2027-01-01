@@ -115,14 +115,15 @@ describe("Statement result delivery", () => {
     assert.equal(calls.length, 1);
   });
 
-  for (const status of [503, 404]) {
+  for (const [status, code] of [[503, "service_unavailable"], [404, "not_found"]] as const) {
     it(`restarts chunk fetching after HTTP ${status}`, async () => {
       const { fn, calls } = makeFetchStub([
-        jsonResponse(200, manifest), jsonResponse(200, chunk0), jsonResponse(status, { message: "unavailable" }),
+        jsonResponse(200, manifest), jsonResponse(200, chunk0),
+        jsonResponse(status, { error: { code, message: "chunk unavailable" } }),
         jsonResponse(200, chunk0), jsonResponse(200, chunk1),
       ]);
       const handle = await new Client(endpoint, { fetch: fn }).statement("SELECT value").submit();
-      await assert.rejects(handle.wait(), { httpStatus: status, statementId: "stmt-1" });
+      await assert.rejects(handle.wait(), { httpStatus: status, statementId: "stmt-1", retryable: status === 503 });
       assert.equal(handle.snapshot(), undefined);
       assert.deepEqual(await handle.refresh(), finished);
       assert.deepEqual(calls.slice(1).map(({ url }) => new URL(url).pathname),
@@ -131,7 +132,10 @@ describe("Statement result delivery", () => {
   }
 
   it("marks a temporary chunk error persistent after execute admits the statement", async () => {
-    const { fn } = makeFetchStub([jsonResponse(200, manifest), jsonResponse(503, { message: "unavailable" })]);
+    const { fn } = makeFetchStub([
+      jsonResponse(200, manifest),
+      jsonResponse(503, { error: { code: "service_unavailable", message: "busy" } }),
+    ]);
     const statement = new Client(endpoint, { fetch: fn }).statement("SELECT value");
     await assert.rejects(statement.execute(), (error) => {
       assert.ok(error instanceof ScopeDBError);
@@ -623,7 +627,7 @@ describe("StatementHandle.wait and cancel", () => {
       await started.promise;
       await handle.cancel();
       response.resolve(outcome === "HTTP 503"
-        ? jsonResponse(503, { message: "unavailable" })
+        ? jsonResponse(503, { error: { code: "service_unavailable", message: "unavailable" } })
         : jsonResponse(200, outcome === "pending" ? pendingStatus() : runningStatus()));
       await assert.rejects(waiting, { name: "ScopeDBError", kind: "StatementCancelled", statementId: "stmt-1" });
       assert.equal(handle.snapshot(), undefined);
@@ -661,7 +665,6 @@ describe("Statement recovery and cancellation signals", () => {
   for (const [status, body, retryable] of [
     [429, { error: { code: "too_many_requests", message: "busy" } }, true],
     [429, { error: { code: "future_refusal", message: "busy" } }, true],
-    [429, { error: { code: "too_many_requests", message: "busy", retryable: false } }, false],
     [429, { error: { code: "", message: "busy" } }, false],
     [429, { code: "", message: "busy" }, false],
     [429, { error: { message: "missing code" } }, false],
@@ -671,11 +674,11 @@ describe("Statement recovery and cancellation signals", () => {
     [429, { error: { code: "internal_server_error", message: "inconsistent" } }, false],
     [429, { error: { code: "unavailable", message: "inconsistent" } }, false],
     [429, { error: { code: "too_many_requests" } }, false],
-    [408, { error: { code: "request_timeout", message: "slow body", retryable: true } }, false],
+    [408, { error: { code: "request_timeout", message: "slow body" } }, false],
     [408, { message: "slow body" }, false],
     [503, { error: { code: "service_unavailable", message: "draining" } }, false],
-    [503, { code: "unavailable", message: "draining", retryable: true }, false],
-    [400, { error: { code: "bad_request", message: "bad sql", retryable: true } }, false],
+    [503, { code: "unavailable", message: "draining" }, false],
+    [400, { error: { code: "bad_request", message: "bad sql" } }, false],
   ] as const) {
     it(`classifies submission retryability through submit and query for ${status} ${JSON.stringify(body)}`, async () => {
       const { fn, calls } = makeFetchStub([jsonResponse(status, body), jsonResponse(status, body)]);
@@ -730,7 +733,6 @@ describe("Statement recovery and cancellation signals", () => {
                 error: {
                   code: "service_unavailable",
                   message: "temporarily unavailable",
-                  retryable: true,
                   details: { phase: "read" },
                 },
               },
@@ -754,7 +756,6 @@ describe("Statement recovery and cancellation signals", () => {
           assert.equal(error.httpStatus, 503);
           assert.equal(error.requestId, "poll-request");
           assert.equal(error.retryAfterMs, 2_000);
-          assert.equal(error.serverRetryable, true);
           assert.deepEqual(error.details, { phase: "read" });
         }
         statementId = error.statementId;

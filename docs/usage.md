@@ -101,7 +101,7 @@ const result = await handle.wait();
 - Passing an `AbortSignal` to `wait()`, `query()`, or `execute()` stops local waiting without cancelling the server statement; call `handle.cancel()` to request server-side cancellation.
 - `cancel()` returns `{ statement_id, status }` where `status` is `"cancelled"`, `"finished"`, or `"failed"`. When `status` is `"finished"` or `"failed"`, call `wait()` or `refresh()` to retrieve the full `ResultSet` or `StatementErrorDetails`; a cancellation request is not confirmation that a write was rolled back.
 - Retain `handle.statementId` to reattach with `client.statementHandle(id)` while the service retains the statement. If polling fails, retry waiting on that handle instead of submitting the SQL again. A query can perform a write, so resubmission can duplicate effects.
-- If `submit()` (or the submission step of `query()` / `execute()`) fails before receiving a snapshot, `error.statementId` is `undefined`. Retry automatically only when `error.retryable` is `true` (a validated HTTP `429` admission refusal where the server permits retry); reconcile possible effects before replaying a mutating statement after transport failures, HTTP `408`, or HTTP `5xx`.
+- If `submit()` (or the submission step of `query()` / `execute()`) fails before receiving a snapshot, `error.statementId` is `undefined`. Retry automatically only when `error.retryable` is `true` (a validated HTTP `429` admission refusal); reconcile possible effects before replaying a mutating statement after transport failures, HTTP `408`, or HTTP `5xx`.
 
 ## Append rows
 
@@ -149,7 +149,7 @@ Atomicity applies to each Append request, not to the whole stream. If a batch is
 
 ### Batching and retries
 
-Streams automatically retry confirmed temporary HTTP 429 admission refusals, respecting the server's retry refusal and `Retry-After`. They do not replay ambiguous writes by default. `table.append()` always makes a single attempt. Neither path promises exactly-once delivery.
+Streams automatically retry confirmed temporary HTTP 429 admission refusals, honoring `Retry-After`. They do not replay ambiguous writes by default. `table.append()` always makes a single attempt. Neither path promises exactly-once delivery.
 
 | Builder method                  | Default          | Description                                                                                              |
 | ------------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------- |
@@ -252,7 +252,7 @@ console.log(result.num_rows_inserted);
 
 ### Caller-managed retries
 
-Prefer a stream when you want the SDK to manage retries. For pre-encoded NDJSON, the [direct Append retry template](../examples/templates/retry-append.ts) provides a bounded, cancellable loop. It retries only confirmed temporary failures, respects the server's retry refusal and retry delay, and does not replay timeouts or cancellations.
+Prefer a stream when you want the SDK to manage retries. For pre-encoded NDJSON, the [direct Append retry template](../examples/templates/retry-append.ts) provides a bounded, cancellable loop. It retries only confirmed temporary failures, honors `Retry-After`, and does not replay timeouts or cancellations.
 
 An `AppendRowsError` with `outcome: "failed"` confirms that the failed request committed no rows. `outcome: "ambiguous"` means it may have committed. Reconcile with your durable source or downstream state before replaying an ambiguous request. Enabling `.retryAmbiguous(true)` is appropriate only when duplicates are acceptable or the application can deduplicate them.
 

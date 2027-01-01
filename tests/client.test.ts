@@ -106,26 +106,39 @@ describe("Client configuration and transport", () => {
 });
 
 describe("Client error mapping", () => {
-  it("maps 4xx to permanent and 429/5xx to temporary ScopeDBError", async () => {
+  it("only retries statement reads on valid transient HTTP errors", async () => {
     const { fn } = makeFetchStub([
-      jsonResponse(404, { message: "not found" }),
+      jsonResponse(404, { error: { code: "not_found", message: "not found" } }),
+      jsonResponse(429, { error: { code: "too_many_requests", message: "rate limited" } }),
+      jsonResponse(503, { error: { code: "service_unavailable", message: "busy" } }),
       jsonResponse(429, { message: "rate limited" }),
-      jsonResponse(503, { message: "service unavailable" }),
+      textResponse(502, "Bad Gateway"),
     ]);
-    const client = new Client("http://localhost:8080", { fetch: fn });
+    const handle = new Client("http://localhost:8080", { fetch: fn }).statementHandle("stmt-1");
 
-    await assert.rejects(
-      () => client.statementHandle("no-such-id").refresh(),
-      (err: unknown) => err instanceof ScopeDBError && err.isPermanent() && err.message.includes("not found"),
-    );
-    await assert.rejects(
-      () => client.catalog().get(),
-      (err: unknown) => err instanceof ScopeDBError && err.isTemporary(),
-    );
-    await assert.rejects(
-      () => client.catalog().get(),
-      (err: unknown) => err instanceof ScopeDBError && err.isTemporary(),
-    );
+    await assert.rejects(handle.refresh(), { message: "not found", retryable: false });
+    await assert.rejects(handle.refresh(), { httpStatus: 429, retryable: true });
+    await assert.rejects(handle.refresh(), { httpStatus: 503, retryable: true });
+    await assert.rejects(handle.refresh(), { httpStatus: 429, retryable: false });
+    await assert.rejects(handle.cancel(), { httpStatus: 502, retryable: false });
+  });
+
+  it("allows resuming an interrupted statement read without replaying a submission", async () => {
+    const client = new Client("https://example.com", {
+      fetch: async () => new Response(new ReadableStream({
+        start(controller) {
+          controller.error(new TypeError("connection reset"));
+        },
+      })),
+    });
+    await assert.rejects(client.statementHandle("stmt-1").refresh(), { retryable: true, statementId: "stmt-1" });
+    await assert.rejects(client.statement("SELECT 1").submit(), (error) => {
+      assert.ok(error instanceof ScopeDBError);
+      assert.equal(error.code, "statement_submission_outcome_unknown");
+      assert.ok(error.isPersistent());
+      assert.equal(error.retryable, false);
+      return true;
+    });
   });
 
   it("falls back to plain text on non-JSON error bodies and wraps transport errors", async () => {
@@ -204,7 +217,7 @@ describe("Client error mapping", () => {
   it("preserves nested server errors and response metadata", async () => {
     const response = new Response(
       JSON.stringify({
-        error: { message: "capacity is unavailable", retryable: false },
+        error: { code: "service_unavailable", message: "capacity is unavailable" },
         request_id: "request-from-body",
       }),
       {
@@ -224,9 +237,11 @@ describe("Client error mapping", () => {
       (err: unknown) => {
         assert.ok(err instanceof ScopeDBError);
         assert.equal(err.message, "capacity is unavailable");
+        assert.equal(err.kind, "CatalogFailed");
+        assert.equal(err.cause, undefined);
         assert.equal(err.httpStatus, 503);
         assert.equal(err.requestId, "request-from-body");
-        assert.equal(err.retryable, false);
+        assert.equal(err.retryable, true);
         assert.equal(err.retryAfterMs, 2_000);
         return true;
       },

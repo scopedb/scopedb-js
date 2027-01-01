@@ -58,8 +58,6 @@ export interface DiagnosticAnnotation {
 export interface ScopeDBErrorOptions {
   catalogOutcome?: CatalogMutationOutcome;
   code?: string;
-  /** Explicit retry permission from the server, independent of local replay policy. */
-  serverRetryable?: boolean;
   details?: unknown;
   cause?: unknown;
   status?: ErrorStatus;
@@ -88,7 +86,6 @@ export class ScopeDBError extends Error {
   /** Commit certainty for a Catalog mutation; absent for reads and dry runs. */
   readonly catalogOutcome?: CatalogMutationOutcome;
   readonly code?: string;
-  readonly serverRetryable?: boolean;
   readonly details?: unknown;
   readonly httpStatus?: number;
   readonly requestId?: string;
@@ -111,7 +108,6 @@ export class ScopeDBError extends Error {
     this.kind = kind;
     this.catalogOutcome = options?.catalogOutcome;
     this.code = options?.code;
-    this.serverRetryable = options?.serverRetryable;
     this.details = options?.details;
     this.httpStatus = options?.httpStatus;
     this.requestId = options?.requestId;

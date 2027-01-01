@@ -32,7 +32,7 @@ export async function appendWithRetry(
     } catch (error) {
       if (
         !(error instanceof AppendRowsError) || error.outcome !== "failed" ||
-        !error.isTemporary() || error.serverRetryable === false ||
+        !error.isTemporary() ||
         error.writeDetails !== undefined || retries >= 2
       ) {
         throw error;

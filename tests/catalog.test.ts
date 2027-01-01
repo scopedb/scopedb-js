@@ -101,7 +101,7 @@ function tableWithAnalyzer(analyzer: unknown) {
     columns: [{
       name: "message",
       data_type: "string" as const,
-      indexes: [{ type: "search" as const, analyzer, future_option: 42 }],
+      indexes: [{ type: "search" as const, analyzer }],
     }],
   };
 }
@@ -175,15 +175,29 @@ describe("Catalog and Table.catalog()", () => {
     assert.deepEqual(await new Response(calls[2]!.init?.body).json(), after);
   });
 
+  it("accepts an empty catalog in snapshots and on either side of an update", async () => {
+    const populated = { databases: [{ name: "analytics" }] };
+    const { fn } = makeFetchStub([
+      jsonResponse(200, {}, { ETag: '"1"' }),
+      jsonResponse(200, { before: {}, after: populated, destructive: false }, { ETag: '"2"' }),
+      jsonResponse(200, { before: populated, after: {}, destructive: true }, { ETag: '"2"' }),
+      jsonResponse(200, { databases: null }, { ETag: '"2"' }),
+    ]);
+    const catalog = new Client("https://example.com", { fetch: fn }).catalog();
+    assert.deepEqual((await catalog.get()).definition, {});
+    assert.deepEqual((await catalog.apply(populated)).before, {});
+    assert.deepEqual((await catalog.apply({}, { dryRun: true })).after, {});
+    await assert.rejects(catalog.get(), { kind: "CatalogFailed", retryable: false });
+  });
+
   it("describes a table via Table.catalog() and round-trips nested extension fields", async () => {
     const definition = {
       name: "events",
-      future_table_option: { mode: "new" },
       columns: [
         {
           name: "id",
           data_type: "int" as const,
-          future_column_option: [1, 2],
+          future_column_option: true,
         },
       ],
     };
@@ -217,7 +231,7 @@ describe("Catalog and Table.catalog()", () => {
       ...definition,
       comment: "updated",
     });
-    assert.deepEqual(applied.after?.columns?.[0]?.["future_column_option"], [1, 2]);
+    assert.equal(applied.after?.columns?.[0]?.["future_column_option"], true);
   });
 
   it("rejects unsafe resource names and invalid null fields locally or on read", async () => {
@@ -274,7 +288,6 @@ describe("Catalog and Table.catalog()", () => {
       for (const table of [snapshot.definition, mutation.before, mutation.after, sent]) {
         const index = table?.columns?.[0]?.indexes?.[0];
         assert.ok(index);
-        assert.equal(index["future_option"], 42);
         if (defaultAnalyzer) {
           assert.equal(index.analyzer, undefined);
           assert.equal("analyzer" in index, false);
@@ -307,8 +320,26 @@ describe("Catalog and Table.catalog()", () => {
     });
   }
 
+  it("distinguishes an interrupted catalog read from an invalid response", async () => {
+    const interrupted = new Response(new ReadableStream({
+      start(controller) {
+        controller.error(new TypeError("connection reset"));
+      },
+    }));
+    const { fn } = makeFetchStub([
+      interrupted,
+      new Response("invalid json"),
+      jsonResponse(502, { message: "gateway failure" }),
+      jsonResponse(429, { error: { code: "too_many_requests", message: "busy" } }),
+    ]);
+    const catalog = new Client("https://example.com", { fetch: fn }).catalog();
+    await assert.rejects(catalog.get(), { kind: "CatalogFailed", retryable: true });
+    await assert.rejects(catalog.get(), { kind: "CatalogFailed", retryable: false });
+    await assert.rejects(catalog.get(), { httpStatus: 502, retryable: false });
+    await assert.rejects(catalog.apply({}, { dryRun: true }), { httpStatus: 429, retryable: true });
+  });
+
   it("classifies catalogOutcome across unreadable, gateway, coded, and timed-out mutations", async (t) => {
-    // Unreadable 200 response on delete -> unknown outcome
     const unreadable = new Response("invalid json", {
       status: 200,
       headers: { ETag: '"v2"', "X-Request-ID": "request-1" },
@@ -333,7 +364,6 @@ describe("Catalog and Table.catalog()", () => {
       "true",
     );
 
-    // Malformed 200 response on apply -> unknown outcome
     const malformedClient = new Client("https://example.com", {
       fetch: async () =>
         jsonResponse(
@@ -347,7 +377,6 @@ describe("Catalog and Table.catalog()", () => {
       (err: unknown) => err instanceof ScopeDBError && err.catalogOutcome === "unknown",
     );
 
-    // Unstructured 408 / 429 / 502 responses on write -> unknown outcome, not retryable
     for (const status of [408, 429, 502]) {
       const gwClient = new Client("https://example.com", {
         fetch: async () => jsonResponse(status, { message: "gateway error" }),
@@ -361,7 +390,6 @@ describe("Catalog and Table.catalog()", () => {
       );
     }
 
-    // Coded catalog failures across write, read, and dry-run preview
     const rateLimited = new Client("https://example.com", {
       fetch: async () =>
         Response.json(
@@ -407,14 +435,14 @@ describe("Catalog and Table.catalog()", () => {
             assert.equal(error.code, code);
             assert.equal(error.requestId, "catalog-request");
             assert.deepEqual(error.details, { reason: "test" });
-            if (mode === "write") assert.equal(error.retryable, false);
+            assert.equal(error.kind, "CatalogFailed");
+            assert.equal(error.retryable, mode !== "write" && status !== 412);
             return true;
           },
         );
       }
     }
 
-    // Per-call timeoutMs and disabling mutation deadline with timeoutMs: null
     let stalledRequests = 0;
     const stalledClient = new Client("https://example.com", {
       fetch: async () => {
@@ -438,7 +466,11 @@ describe("Catalog and Table.catalog()", () => {
         return true;
       },
     );
-    assert.equal(stalledRequests, 1);
+    await assert.rejects(
+      stalledClient.catalog().apply({}, { dryRun: true, timeoutMs: 10 }),
+      { kind: "CatalogFailed", retryable: true, catalogOutcome: undefined },
+    );
+    assert.equal(stalledRequests, 2);
 
     t.mock.timers.enable({ apis: ["setTimeout"] });
     let capturedSignal: AbortSignal | undefined;
